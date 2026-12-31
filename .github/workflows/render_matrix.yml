@@ -34,13 +34,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install FFmpeg, Fonts & Python Dependencies
+      - name: setup-node-for-ytdlp
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install FFmpeg, Fonts & Latest Nightly yt-dlp + ejs
         env:
           MODE: ${{ inputs.mode }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-padauk fonts-inter fontconfig
-          pip install --quiet --upgrade edge-tts yt-dlp huggingface_hub
+          pip install --quiet --upgrade pip
+          pip install --quiet --upgrade edge-tts huggingface_hub
+          pip install --quiet -U --pre "yt-dlp[default]" yt-dlp-ejs
           if [ "$MODE" = "asr" ]; then
             pip install --quiet faster-whisper
           fi
@@ -63,6 +70,7 @@ jobs:
           MODE: ${{ inputs.mode }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_VAULT_REPO: ${{ secrets.HF_VAULT_REPO }}
+          YTDLP_OPTS: "--js-runtimes node"
         run: python3 render_part.py "$PART_NUM" "$MODE"
 
       - name: Upload Part Output to Temporary Release
@@ -133,7 +141,6 @@ jobs:
               "-c", "copy", "-movflags", "+faststart", str(final_mp4)
           ], check=True)
 
-          # Delete raw parts immediately to free disk before upload
           for p in parts:
               fp = Path(f"work/parts/out_part_{p}.mp4")
               if fp.exists():
@@ -159,7 +166,6 @@ jobs:
           Path("work/vault_done.json").write_text(json.dumps(meta), encoding="utf-8")
           EOF
 
-          # Leave tiny completion receipt & delete all temporary MP4 assets from public GitHub Release
           gh release upload "$JOB_TAG" "work/vault_done.json" --clobber
           python3 - << 'EOF'
           import os, json, subprocess
