@@ -44,10 +44,13 @@ jobs:
           MODE: ${{ inputs.mode }}
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-padauk fonts-inter fontconfig
+          sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-padauk fontconfig
+          sudo apt-get install -y -qq fonts-inter || true
           pip install --quiet --upgrade pip
           pip install --quiet --upgrade edge-tts huggingface_hub
           pip install --quiet -U --pre "yt-dlp[default]" yt-dlp-ejs
+          mkdir -p ~/.config/yt-dlp
+          printf '%s\n' '--js-runtimes node' > ~/.config/yt-dlp/config
           if [ "$MODE" = "asr" ]; then
             pip install --quiet faster-whisper
           fi
@@ -71,7 +74,6 @@ jobs:
           MODE: ${{ inputs.mode }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_VAULT_REPO: ${{ secrets.HF_VAULT_REPO }}
-          YTDLP_OPTS: "--js-runtimes node"
         run: python3 render_part.py "$PART_NUM" "$MODE"
 
       - name: Upload Part Output to Temporary Release
@@ -87,6 +89,37 @@ jobs:
             gh release upload "$JOB_TAG" "work/preview_done.json" --clobber
           else
             gh release upload "$JOB_TAG" "work/out_part_${PART_NUM}.mp4" --clobber
+          fi
+
+      - name: Upload Runner Error Receipt on Failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JOB_TAG: job-${{ inputs.job_id }}
+          PART_NUM: ${{ matrix.part_num }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          mkdir -p work
+          if [ ! -f "work/runner_error.json" ]; then
+            python3 - << 'EOF'
+          import os, json
+          from pathlib import Path
+          Path("work/runner_error.json").write_text(json.dumps({
+              "part": os.environ.get("PART_NUM", "1"),
+              "mode": os.environ.get("MODE", "render"),
+              "error": "Runner step failed before completing worker (check GitHub Actions log).",
+          }), encoding="utf-8")
+          EOF
+          fi
+          if [ "$MODE" = "asr" ]; then
+            cp work/runner_error.json "work/asr_error_part_${PART_NUM}.json"
+            gh release upload "$JOB_TAG" "work/asr_error_part_${PART_NUM}.json" --clobber || true
+          elif [ "$MODE" = "preview" ]; then
+            cp work/runner_error.json "work/preview_error.json"
+            gh release upload "$JOB_TAG" "work/preview_error.json" --clobber || true
+          else
+            cp work/runner_error.json "work/render_error_part_${PART_NUM}.json"
+            gh release upload "$JOB_TAG" "work/render_error_part_${PART_NUM}.json" --clobber || true
           fi
 
   merge_and_vault:

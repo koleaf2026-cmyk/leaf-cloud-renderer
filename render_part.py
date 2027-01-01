@@ -2,10 +2,70 @@ import os
 import re
 import sys
 import json
+import shutil
 import asyncio
 import subprocess
 from pathlib import Path
 import edge_tts
+
+
+def _ytdlp_base_args() -> list[str]:
+    args = ["yt-dlp", "--no-playlist"]
+    if shutil.which("node"):
+        args.extend(["--js-runtimes", "node"])
+    return args
+
+
+def _run_ytdlp_download(
+    base_extra: list[str],
+    source_url: str,
+    work: Path,
+    glob_pattern: str,
+    min_bytes: int = 2048,
+) -> Path:
+    """Tries cookies + JS runtime first, then alternate YouTube clients, returning the actual downloaded file."""
+    cookies_file = work / "cookies.txt"
+    strategies: list[tuple[str, list[str]]] = []
+    if cookies_file.exists() and cookies_file.stat().st_size > 20:
+        strategies.append(("default+cookies", ["--cookies", str(cookies_file)]))
+        strategies.append((
+            "android_web+cookies",
+            ["--cookies", str(cookies_file), "--extractor-args", "youtube:player_client=android,tv_embedded,web"],
+        ))
+    strategies.append(("default", []))
+    strategies.append((
+        "android_tv_web",
+        ["--extractor-args", "youtube:player_client=android,tv_embedded,web"],
+    ))
+    strategies.append((
+        "ios_web",
+        ["--extractor-args", "youtube:player_client=ios,web"],
+    ))
+
+    last_err = ""
+    for label, extra in strategies:
+        for stale in work.glob(glob_pattern):
+            try:
+                stale.unlink()
+            except Exception:
+                pass
+        cmd = [*_ytdlp_base_args(), *base_extra, *extra, source_url]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        hits = sorted(
+            [p for p in work.glob(glob_pattern) if p.is_file() and p.stat().st_size >= min_bytes],
+            key=lambda p: p.stat().st_size,
+            reverse=True,
+        )
+        if proc.returncode == 0 and hits:
+            return hits[0]
+        if hits:
+            return hits[0]
+        tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        msg = " | ".join(tail[-3:])[:260]
+        last_err = f"[{label}] {msg or f'exit {proc.returncode}'}"
+        print(f"yt-dlp attempt failed: {last_err}", flush=True)
+
+    raise RuntimeError(f"yt-dlp failed across all strategies: {last_err}")
 
 
 def run_auto_asr_part(manifest: dict, part_spec: dict, part_num: str, work: Path):
@@ -14,21 +74,31 @@ def run_auto_asr_part(manifest: dict, part_spec: dict, part_num: str, work: Path
 
     p_start = max(0.0, float(part_spec.get("partStartSec", 0)))
     p_end = float(part_spec.get("partEndSec", p_start + 600))
-    aud_mp3 = work / f"asr_slice_{part_num}.mp3"
+    prefix = f"asr_slice_{part_num}"
+    out_tpl = str(work / f"{prefix}.%(ext)s")
 
-    cmd = [
-        "yt-dlp", "--no-playlist", "-x", "--audio-format", "mp3",
-        "--postprocessor-args", "ffmpeg:-ac 1 -ar 16000",
-        "--download-sections", f"*{p_start:.2f}-{p_end:.2f}",
-        "-o", str(aud_mp3),
-    ]
-    if (work / "cookies.txt").exists():
-        cmd.extend(["--cookies", str(work / "cookies.txt")])
-    cmd.append(manifest["sourceUrl"])
-    subprocess.run(cmd, check=True)
+    downloaded = _run_ytdlp_download(
+        [
+            "-f", "bestaudio/best[height<=480]/best",
+            "--download-sections", f"*{p_start:.2f}-{p_end:.2f}",
+            "-o", out_tpl,
+        ],
+        manifest["sourceUrl"],
+        work,
+        f"{prefix}.*",
+        min_bytes=1024,
+    )
+
+    aud_wav = work / f"asr_mono_{part_num}.wav"
+    subprocess.run([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(downloaded),
+        "-vn", "-ac", "1", "-ar", "16000",
+        str(aud_wav),
+    ], check=True)
 
     model = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=4)
-    segments, _ = model.transcribe(str(aud_mp3), vad_filter=True)
+    segments, _ = model.transcribe(str(aud_wav), vad_filter=True)
 
     cues = []
     for seg in segments:
@@ -59,22 +129,26 @@ def run_preview_clip_part(manifest: dict, work: Path):
     start_sec = max(0.0, float(manifest.get("startSec") or 0.0))
     end_sec = max(start_sec + 5.0, min(start_sec + 25.0, float(manifest.get("endSec") or (start_sec + 20.0))))
 
-    raw_mp4 = work / "preview_raw.mp4"
+    raw_prefix = "preview_raw"
     out_mp4 = work / "preview_clip.mp4"
     fmt = "bestvideo[height<=480][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<=480][ext=mp4]/best[height<=480]/best"
-    cmd_dl = [
-        "yt-dlp", "--no-playlist", "-f", fmt, "--merge-output-format", "mp4",
-        "--download-sections", f"*{start_sec:.2f}-{end_sec:.2f}",
-        "--force-keyframes-at-cuts", "-o", str(raw_mp4),
-    ]
-    if (work / "cookies.txt").exists():
-        cmd_dl.extend(["--cookies", str(work / "cookies.txt")])
-    cmd_dl.append(source_url)
-    subprocess.run(cmd_dl, check=True)
+    downloaded = _run_ytdlp_download(
+        [
+            "-f", fmt,
+            "--merge-output-format", "mp4",
+            "--download-sections", f"*{start_sec:.2f}-{end_sec:.2f}",
+            "--force-keyframes-at-cuts",
+            "-o", str(work / f"{raw_prefix}.%(ext)s"),
+        ],
+        source_url,
+        work,
+        f"{raw_prefix}.*",
+        min_bytes=4096,
+    )
 
     subprocess.run([
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-i", str(raw_mp4),
+        "-i", str(downloaded),
         "-t", "20",
         "-vf", "scale='min(854,iw)':-2",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
@@ -260,17 +334,21 @@ def main():
     dl_start = max(0.0, p_start - 2.0)
     dl_end = p_end + 5.0
     max_h = 1080 if cfg.get("resolution", "1080p") == "1080p" else 720
-    src_mp4 = work / "slice.mp4"
-    fmt = f"bestvideo[height<={max_h}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<={max_h}]"
-    cmd_dl = [
-        "yt-dlp", "--no-playlist", "-f", fmt, "--merge-output-format", "mp4",
-        "--download-sections", f"*{dl_start:.2f}-{dl_end:.2f}",
-        "--force-keyframes-at-cuts", "-o", str(src_mp4),
-    ]
-    if (work / "cookies.txt").exists():
-        cmd_dl.extend(["--cookies", str(work / "cookies.txt")])
-    cmd_dl.append(manifest["sourceUrl"])
-    subprocess.run(cmd_dl, check=True)
+    src_prefix = "slice"
+    fmt = f"bestvideo[height<={max_h}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<={max_h}][ext=mp4]/best[height<={max_h}]/best"
+    src_mp4 = _run_ytdlp_download(
+        [
+            "-f", fmt,
+            "--merge-output-format", "mp4",
+            "--download-sections", f"*{dl_start:.2f}-{dl_end:.2f}",
+            "--force-keyframes-at-cuts",
+            "-o", str(work / f"{src_prefix}.%(ext)s"),
+        ],
+        manifest["sourceUrl"],
+        work,
+        f"{src_prefix}.*",
+        min_bytes=4096,
+    )
 
     # 4. FFmpeg Compositor (1:1 Parity with Frontend Calibration Studio)
     def clamp_f(val: float, lo: float, hi: float) -> float:
@@ -550,4 +628,21 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        part_arg = str(sys.argv[1]) if len(sys.argv) > 1 else "1"
+        mode_arg = str(sys.argv[2]) if len(sys.argv) > 2 else "render"
+        try:
+            work_dir = Path("work")
+            work_dir.mkdir(parents=True, exist_ok=True)
+            err_payload = {
+                "part": part_arg,
+                "mode": mode_arg,
+                "error": str(exc)[:400],
+            }
+            (work_dir / "runner_error.json").write_text(json.dumps(err_payload, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+        print(f"RUNNER_ERROR [{mode_arg} part={part_arg}]: {exc}", file=sys.stderr, flush=True)
+        sys.exit(1)
