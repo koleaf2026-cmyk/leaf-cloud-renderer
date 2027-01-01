@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import json
 import asyncio
@@ -43,6 +44,65 @@ def run_auto_asr_part(manifest: dict, part_spec: dict, part_num: str, work: Path
 
     out_json = work / f"asr_part_{part_num}.json"
     out_json.write_text(json.dumps({"part": part_num, "cues": cues}, ensure_ascii=False), encoding="utf-8")
+
+
+def run_preview_clip_part(manifest: dict, work: Path):
+    """Downloads a 20s 480p clip via yt-dlp, remuxes faststart H.264/AAC, and uploads to HF Vault."""
+    hf_token = os.getenv("HF_TOKEN", "").strip()
+    hf_repo = os.getenv("HF_VAULT_REPO", "").strip()
+    if not (hf_token and hf_repo):
+        raise RuntimeError("Missing HF_TOKEN or HF_VAULT_REPO for preview clip upload.")
+
+    source_url = str(manifest.get("sourceUrl") or "").strip()
+    raw_key = str(manifest.get("previewKey") or manifest.get("jobId") or "preview")
+    safe_key = re.sub(r"[^A-Za-z0-9_-]", "", raw_key)[:48] or "preview"
+    start_sec = max(0.0, float(manifest.get("startSec") or 0.0))
+    end_sec = max(start_sec + 5.0, min(start_sec + 25.0, float(manifest.get("endSec") or (start_sec + 20.0))))
+
+    raw_mp4 = work / "preview_raw.mp4"
+    out_mp4 = work / "preview_clip.mp4"
+    fmt = "bestvideo[height<=480][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<=480][ext=mp4]/best[height<=480]/best"
+    cmd_dl = [
+        "yt-dlp", "--no-playlist", "-f", fmt, "--merge-output-format", "mp4",
+        "--download-sections", f"*{start_sec:.2f}-{end_sec:.2f}",
+        "--force-keyframes-at-cuts", "-o", str(raw_mp4),
+    ]
+    if (work / "cookies.txt").exists():
+        cmd_dl.extend(["--cookies", str(work / "cookies.txt")])
+    cmd_dl.append(source_url)
+    subprocess.run(cmd_dl, check=True)
+
+    subprocess.run([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(raw_mp4),
+        "-t", "20",
+        "-vf", "scale='min(854,iw)':-2",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "96k", "-ar", "48000", "-ac", "2",
+        "-movflags", "+faststart",
+        str(out_mp4),
+    ], check=True)
+
+    from huggingface_hub import HfApi
+    vault_path = f"previews/{safe_key}.mp4"
+    api = HfApi(token=hf_token)
+    api.upload_file(
+        path_or_fileobj=str(out_mp4),
+        path_in_repo=vault_path,
+        repo_id=hf_repo,
+        repo_type="dataset",
+        commit_message=f"Upload 20s preview clip {safe_key}",
+    )
+    meta = {
+        "ok": True,
+        "preview_key": safe_key,
+        "vault_path": vault_path,
+        "size_bytes": out_mp4.stat().st_size,
+        "start_sec": round(start_sec, 2),
+        "end_sec": round(end_sec, 2),
+    }
+    (work / "preview_done.json").write_text(json.dumps(meta), encoding="utf-8")
 
 
 async def synth_part_edge_tts(
@@ -129,6 +189,10 @@ def main():
     mode = sys.argv[2] if len(sys.argv) > 2 else "render"
     work = Path("work")
     manifest = json.loads((work / "manifest.json").read_text(encoding="utf-8"))
+    if mode == "preview":
+        run_preview_clip_part(manifest, work)
+        return
+
     part_spec = manifest["parts"][part_num]
 
     if mode == "asr":

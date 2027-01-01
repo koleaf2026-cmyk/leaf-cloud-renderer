@@ -12,7 +12,7 @@ on:
         required: true
         type: string
       mode:
-        description: "render or asr"
+        description: "render, asr, or preview"
         required: false
         default: "render"
         type: string
@@ -83,6 +83,8 @@ jobs:
         run: |
           if [ "$MODE" = "asr" ]; then
             gh release upload "$JOB_TAG" "work/asr_part_${PART_NUM}.json" --clobber
+          elif [ "$MODE" = "preview" ]; then
+            gh release upload "$JOB_TAG" "work/preview_done.json" --clobber
           else
             gh release upload "$JOB_TAG" "work/out_part_${PART_NUM}.mp4" --clobber
           fi
@@ -90,7 +92,7 @@ jobs:
   merge_and_vault:
     name: Lightning Merge -> Private Hugging Face Vault
     needs: process_parts
-    if: ${{ inputs.mode != 'asr' }}
+    if: ${{ inputs.mode == 'render' || inputs.mode == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
