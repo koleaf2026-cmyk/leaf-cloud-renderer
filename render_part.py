@@ -19,7 +19,7 @@ def run_auto_asr_part(manifest: dict, part_spec: dict, part_num: str, work: Path
         "yt-dlp", "--no-playlist", "-x", "--audio-format", "mp3",
         "--postprocessor-args", "ffmpeg:-ac 1 -ar 16000",
         "--download-sections", f"*{p_start:.2f}-{p_end:.2f}",
-        "-o", str(aud_mp3)
+        "-o", str(aud_mp3),
     ]
     if (work / "cookies.txt").exists():
         cmd.extend(["--cookies", str(work / "cookies.txt")])
@@ -36,7 +36,7 @@ def run_auto_asr_part(manifest: dict, part_spec: dict, part_num: str, work: Path
             cues.append({
                 "start": round(p_start + float(seg.start), 2),
                 "end": round(p_start + max(float(seg.start) + 0.45, float(seg.end)), 2),
-                "text": txt
+                "text": txt,
             })
     if not cues:
         cues = [{"start": p_start, "end": min(p_end, p_start + 4.0), "text": "..."}]
@@ -64,7 +64,7 @@ async def synth_part_edge_tts(lines: list[dict], voice: str, rate_str: str, work
         # Silent fallback so 1 transient Microsoft hiccup never kills a 6-hour render
         subprocess.run([
             "ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
-            "-t", "0.8", str(out_mp3)
+            "-t", "0.8", str(out_mp3),
         ], check=True)
         return out_mp3
 
@@ -112,7 +112,7 @@ def maybe_run_rvc(mixed_wav: Path, cfg: dict, work: Path) -> Path:
             f0up_key=int(rvc_cfg.get("pitch", 0)),
             index_rate=float(rvc_cfg.get("indexRate", 0.70)),
             protect=float(rvc_cfg.get("protect", 0.35)),
-            rms_mix_rate=0.25
+            rms_mix_rate=0.25,
         )
         rvc.infer_file(str(mixed_wav), str(rvc_out))
         if rvc_out.exists() and rvc_out.stat().st_size > 1000:
@@ -151,7 +151,7 @@ def main():
     for idx, mp3_path in enumerate(mp3_files):
         pr = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(mp3_path)],
-            capture_output=True, text=True
+            capture_output=True, text=True,
         )
         tts_dur = max(0.35, float(pr.stdout.strip() or 1.5))
         ln = lines[idx]
@@ -165,7 +165,7 @@ def main():
         padded_wav = work / f"pad_{idx:04d}.wav"
         subprocess.run([
             "ffmpeg", "-y", "-loglevel", "error", "-i", str(mp3_path),
-            "-af", f"apad=whole_dur={slot_dur:.3f}", "-ar", "48000", "-ac", "2", str(padded_wav)
+            "-af", f"apad=whole_dur={slot_dur:.3f}", "-ar", "48000", "-ac", "2", str(padded_wav),
         ], check=True)
         cat_audio.append(f"file '{padded_wav.resolve().as_posix()}'")
         clean_sub = ln["text"].replace("\n", " ").replace("{", "(").replace("}", ")")
@@ -177,7 +177,7 @@ def main():
     mixed_wav = work / "mixed_audio.wav"
     subprocess.run([
         "ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
-        "-i", str(aud_list), "-c:a", "pcm_s16le", str(mixed_wav)
+        "-i", str(aud_list), "-c:a", "pcm_s16le", str(mixed_wav),
     ], check=True)
 
     # Optional Whole-Part RVC v2 Voice Conversion
@@ -194,7 +194,7 @@ def main():
     cmd_dl = [
         "yt-dlp", "--no-playlist", "-f", fmt, "--merge-output-format", "mp4",
         "--download-sections", f"*{dl_start:.2f}-{dl_end:.2f}",
-        "--force-keyframes-at-cuts", "-o", str(src_mp4)
+        "--force-keyframes-at-cuts", "-o", str(src_mp4),
     ]
     if (work / "cookies.txt").exists():
         cmd_dl.extend(["--cookies", str(work / "cookies.txt")])
@@ -262,7 +262,11 @@ def main():
         bh = max(8, min(out_h - by, int(round((float(box["h"]) / 100.0) * out_h))))
         sigma = max(4, int(box["sigma"]))
         nxt = f"[vb{b_idx}]"
-        fc.append(f"{cur}split=2[b{b_idx}][t{b_idx}];[t{b_idx}]crop={bw}:{bh}:{bx}:{by},gblur=sigma={sigma}[bl{b_idx}];[b{b_idx}][bl{b_idx}]overlay={bx}:{by}{nxt}")
+        fc.append(
+            f"{cur}split=2[b{b_idx}][t{b_idx}];"
+            f"[t{b_idx}]crop={bw}:{bh}:{bx}:{by},gblur=sigma={sigma}[bl{b_idx}];"
+            f"[b{b_idx}][bl{b_idx}]overlay={bx}:{by}{nxt}"
+        )
         cur = nxt
 
     # Custom Font / Default Font ASS Subtitles (Locked to Blur Zone)
@@ -311,7 +315,7 @@ def main():
         "-filter_complex", ";".join(fc), "-map", "[vout]", "-map", "1:a:0",
         "-c:v", "libx264", "-preset", "superfast", "-b:v", bitrate, "-maxrate", "4500k", "-bufsize", "8000k",
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
-        "-shortest", "-movflags", "+faststart", str(out_mp4)
+        "-shortest", "-movflags", "+faststart", str(out_mp4),
     ]
     subprocess.run(cmd_ff, check=True)
 
