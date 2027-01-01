@@ -201,26 +201,77 @@ def main():
     cmd_dl.append(manifest["sourceUrl"])
     subprocess.run(cmd_dl, check=True)
 
-    # 4. FFmpeg Compositor
+    # 4. FFmpeg Compositor (1:1 Parity with Frontend Calibration Studio)
+    def clamp_f(val: float, lo: float, hi: float) -> float:
+        return max(lo, min(hi, val))
+
     out_w = 1920 if cfg.get("resolution", "1080p") == "1080p" else 1280
     out_h = 1080 if cfg.get("resolution", "1080p") == "1080p" else 720
     if cfg.get("ratio") == "9:16":
         out_w, out_h = (1080, 1920) if cfg.get("resolution", "1080p") == "1080p" else (720, 1280)
 
-    fps = int(cfg.get("exportFps", 24))
+    fps = int(cfg.get("fps") or cfg.get("exportFps") or 24)
     bitrate = "3800k" if cfg.get("resolution", "1080p") == "1080p" else "2200k"
-    flip = bool(cfg.get("flip", True))
-    zoom = max(0.5, float(cfg.get("zoom", 109)) / 100.0)
-    off_x = max(-100.0, min(100.0, float(cfg.get("offsetX", 3))))
-    off_y = max(-100.0, min(100.0, float(cfg.get("offsetY", -16))))
-    brightness = (float(cfg.get("brightness", 90)) - 100.0) / 100.0
-    contrast = float(cfg.get("contrast", 118)) / 100.0
-    saturation = float(cfg.get("saturation", 118)) / 100.0
+    flip = bool(cfg["mirrorFlip"]) if "mirrorFlip" in cfg else bool(cfg.get("flip", True))
+    zoom = max(0.8, min(2.0, float(cfg.get("zoom", 109)) / 100.0))
+    off_x = clamp_f(float(cfg["panX"] if "panX" in cfg else cfg.get("offsetX", 3)), -100.0, 100.0)
+    off_y = clamp_f(float(cfg["panY"] if "panY" in cfg else cfg.get("offsetY", -16)), -100.0, 100.0)
+    fit_mode = str(cfg.get("fitMode", "fit"))
+    canvas_bg_mode = str(cfg.get("canvasBgMode", "blur"))
 
-    scaled_w = max(out_w, int(round(out_w * zoom / 2) * 2))
-    scaled_h = max(out_h, int(round(out_h * zoom / 2) * 2))
-    crop_x = max(0, min(scaled_w - out_w, int(round(((scaled_w - out_w) / 2.0) * (1.0 + off_x / 100.0)))))
-    crop_y = max(0, min(scaled_h - out_h, int(round(((scaled_h - out_h) / 2.0) * (1.0 + off_y / 100.0)))))
+    # Pro Color Grade math mirroring src/utils/studio.ts -> computeEffectiveColorGrade()
+    strength = clamp_f(float(cfg.get("colorStrength", 100)), 0.0, 180.0) / 100.0
+    exposure = clamp_f(float(cfg.get("exposure", 0)), -100.0, 100.0) * strength
+    highlights = clamp_f(float(cfg.get("highlights", 0)), -100.0, 100.0) * strength
+    shadows = clamp_f(float(cfg.get("shadows", 0)), -100.0, 100.0) * strength
+    temperature = clamp_f(float(cfg.get("temperature", 0)), -100.0, 100.0) * strength
+    tint = clamp_f(float(cfg.get("tint", 0)), -100.0, 100.0) * strength
+    sharpen = clamp_f(float(cfg.get("sharpen", 12)), 0.0, 100.0) * min(1.5, strength)
+    vignette = clamp_f(float(cfg.get("vignette", 0)), 0.0, 100.0) * min(1.5, strength)
+    fade = clamp_f(float(cfg.get("fade", 0)), 0.0, 100.0) * min(1.5, strength)
+    skin_protect = bool(cfg.get("skinProtect", True))
+
+    base_b = clamp_f(float(cfg.get("brightness", 90)), 50.0, 160.0) / 100.0
+    base_c = clamp_f(float(cfg.get("contrast", 118)), 50.0, 180.0) / 100.0
+    base_s = clamp_f(float(cfg.get("saturation", 118)), 0.0, 200.0) / 100.0
+    raw_sat_delta = (base_s - 1.0) * strength
+    sat_delta = raw_sat_delta * 0.7 if (skin_protect and raw_sat_delta > 0) else raw_sat_delta
+
+    exposure_boost = exposure / 220.0
+    hs_lift = shadows * 0.0012 - highlights * 0.0005
+    eff_b = clamp_f(1.0 + (base_b - 1.0) * strength + exposure_boost + hs_lift, 0.35, 1.85)
+    eff_c = clamp_f(1.0 + (base_c - 1.0) * strength - fade / 500.0 + sharpen / 900.0, 0.4, 2.05)
+    eff_s = clamp_f(1.0 + sat_delta, 0.0, 2.2)
+    ff_b = clamp_f(eff_b - 1.0, -0.6, 0.6)
+
+    temp_norm = clamp_f(temperature / 100.0, -1.0, 1.0)
+    tint_norm = clamp_f(tint / 100.0, -1.0, 1.0)
+    sh_norm = clamp_f(shadows / 100.0, -1.0, 1.0)
+    hi_norm = clamp_f(highlights / 100.0, -1.0, 1.0)
+    rs = clamp_f(sh_norm * 0.14 + temp_norm * 0.08, -0.5, 0.5)
+    gs = clamp_f(sh_norm * 0.14 - tint_norm * 0.10, -0.5, 0.5)
+    bs = clamp_f(sh_norm * 0.14 - temp_norm * 0.10, -0.5, 0.5)
+    rh = clamp_f(hi_norm * 0.16 + temp_norm * 0.14, -0.5, 0.5)
+    gh = clamp_f(hi_norm * 0.16 - tint_norm * 0.10, -0.5, 0.5)
+    bh = clamp_f(hi_norm * 0.16 - temp_norm * 0.14, -0.5, 0.5)
+
+    grade_filters = [f"eq=brightness={ff_b:.3f}:contrast={eff_c:.3f}:saturation={eff_s:.3f}"]
+    if abs(rs) + abs(gs) + abs(bs) + abs(rh) + abs(gh) + abs(bh) > 0.005:
+        grade_filters.append(f"colorbalance=rs={rs:.3f}:gs={gs:.3f}:bs={bs:.3f}:rh={rh:.3f}:gh={gh:.3f}:bh={bh:.3f}")
+    if fade > 1.0:
+        black_lift = min(0.25, (fade / 100.0) * 0.18)
+        grade_filters.append(f"curves=all='0/{black_lift:.3f} 1/1'")
+    if sharpen > 1.0:
+        amt = min(2.0, (sharpen / 100.0) * 1.4)
+        grade_filters.append(f"unsharp=5:5:{amt:.2f}:5:5:0.0")
+    if vignette > 1.0:
+        import math
+        angle = math.pi / (6.5 - min(4.2, (vignette / 100.0) * 4.0))
+        grade_filters.append(f"vignette=angle={angle:.3f}")
+    if cfg.get("colorLut") == "custom-cube" and (work / "lut.cube").exists():
+        grade_filters.append("lut3d=file=work/lut.cube")
+
+    grade_chain = ",".join(grade_filters)
 
     fc, cat_v = [], []
     for idx, seg in enumerate(segments):
@@ -239,54 +290,161 @@ def main():
         cat_v.append(f"[s{idx}]")
 
     fc.append(f"{''.join(cat_v)}concat=n={len(segments)}:v=1:a=0[vcat]")
-    fc.append(
-        f"[vcat]fps={fps},scale={scaled_w}:{scaled_h}:force_original_aspect_ratio=increase,"
-        f"crop={out_w}:{out_h}:{crop_x}:{crop_y},"
-        f"eq=brightness={brightness:.2f}:contrast={contrast:.2f}:saturation={saturation:.2f}[vgraded]"
-    )
+
+    scaled_w = max(2, int(round(out_w * zoom / 2) * 2))
+    scaled_h = max(2, int(round(out_h * zoom / 2) * 2))
+    pan_shift_x = int(round((off_x / 100.0) * out_w * 0.35))
+    pan_shift_y = int(round((off_y / 100.0) * out_h * 0.35))
+
+    if fit_mode == "fill":
+        fw = max(out_w, scaled_w)
+        fh = max(out_h, scaled_h)
+        cx = max(0, min(fw - out_w, int(round(((fw - out_w) / 2.0) * (1.0 - off_x / 100.0)))))
+        cy = max(0, min(fh - out_h, int(round(((fh - out_h) / 2.0) * (1.0 - off_y / 100.0)))))
+        fc.append(
+            f"[vcat]fps={fps},scale={fw}:{fh}:force_original_aspect_ratio=increase,"
+            f"crop={out_w}:{out_h}:{cx}:{cy},{grade_chain}[vgraded]"
+        )
+    else:
+        if canvas_bg_mode == "blur":
+            fc.append(f"[vcat]fps={fps},split=2[vf_src][vb_src]")
+            fc.append(
+                f"[vb_src]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,"
+                f"crop={out_w}:{out_h},gblur=sigma=22,eq=brightness=-0.08[vbg]"
+            )
+            fc.append(
+                f"[vf_src]scale={scaled_w}:{scaled_h}:force_original_aspect_ratio=decrease[vfg]"
+            )
+        else:
+            fc.append(
+                f"[vcat]fps={fps},scale={scaled_w}:{scaled_h}:force_original_aspect_ratio=decrease[vfg]"
+            )
+            fc.append(f"color=c=black:s={out_w}x{out_h}:r={fps}[vbg]")
+        fc.append(
+            f"[vbg][vfg]overlay=(W-w)/2+{pan_shift_x}:(H-h)/2+{pan_shift_y}:shortest=1,"
+            f"{grade_chain}[vgraded]"
+        )
     cur = "[vgraded]"
 
-    # Bottom Blur Band + B1 / B2 Extra Boxes
+    # Bottom Blur Band + B1 / B2 Extra Boxes (Gaussian or Mosaic + True Feather Alpha)
+    blur_style = str(cfg.get("blurStyle", "gaussian"))
+    bb = cfg.get("bottomBlur") or cfg.get("blurBand") or {}
+    blur_enabled = bool(bb["enabled"]) if "enabled" in bb else bool(cfg.get("blurEnabled", True))
+
     blur_boxes = []
-    bb = cfg.get("blurBand", {})
-    if cfg.get("blurEnabled", True) and int(bb.get("intensity", 15)) > 0:
-        blur_boxes.append({"x": 0, "y": bb.get("y", 82), "w": 100, "h": bb.get("height", 13), "sigma": bb.get("intensity", 15)})
-    for ex in cfg.get("extraBlurBoxes", []):
+    if blur_enabled and int(bb.get("intensity", 15)) > 0:
+        blur_boxes.append({
+            "x": 0.0,
+            "y": float(bb.get("y", 82)),
+            "w": 100.0,
+            "h": float(bb.get("height", 13)),
+            "sigma": int(bb.get("intensity", 15)),
+            "feather": float(bb.get("feather", 55)),
+            "is_band": True,
+        })
+
+    extra_candidates = []
+    for k in ("extraBlur1", "extraBlur2"):
+        if isinstance(cfg.get(k), dict):
+            extra_candidates.append(cfg[k])
+    if not extra_candidates and isinstance(cfg.get("extraBlurBoxes"), list):
+        extra_candidates = cfg["extraBlurBoxes"]
+    for ex in extra_candidates:
         if ex.get("enabled") and int(ex.get("intensity", 0)) > 0:
-            blur_boxes.append({"x": ex["x"], "y": ex["y"], "w": ex["width"], "h": ex["height"], "sigma": ex["intensity"]})
+            blur_boxes.append({
+                "x": float(ex.get("x", 4)),
+                "y": float(ex.get("y", 4)),
+                "w": float(ex.get("width", 18)),
+                "h": float(ex.get("height", 10)),
+                "sigma": int(ex.get("intensity", 14)),
+                "feather": float(ex.get("feather", 50)),
+                "is_band": False,
+            })
 
     for b_idx, box in enumerate(blur_boxes):
-        bx = max(0, min(out_w - 8, int(round((float(box["x"]) / 100.0) * out_w))))
-        by = max(0, min(out_h - 8, int(round((float(box["y"]) / 100.0) * out_h))))
-        bw = max(8, min(out_w - bx, int(round((float(box["w"]) / 100.0) * out_w))))
-        bh = max(8, min(out_h - by, int(round((float(box["h"]) / 100.0) * out_h))))
+        bx = max(0, min(out_w - 8, int(round((box["x"] / 100.0) * out_w))))
+        by = max(0, min(out_h - 8, int(round((box["y"] / 100.0) * out_h))))
+        bw = max(8, min(out_w - bx, int(round((box["w"] / 100.0) * out_w))))
+        bh = max(8, min(out_h - by, int(round((box["h"] / 100.0) * out_h))))
         sigma = max(4, int(box["sigma"]))
+        feather_pct = clamp_f(box["feather"], 0.0, 100.0)
+
+        if blur_style == "mosaic":
+            block = max(6, min(28, int(round(sigma * 0.85))))
+            dw = max(2, bw // block)
+            dh = max(2, bh // block)
+            fx_core = f"scale={dw}:{dh}:flags=neighbor,scale={bw}:{bh}:flags=neighbor"
+        else:
+            fx_core = f"gblur=sigma={sigma}"
+
+        if feather_pct > 2.0:
+            if box["is_band"]:
+                f_px = max(2, int(round((feather_pct / 100.0) * bh * 0.45)))
+                alpha_expr = f"255*min(1\\,min(Y/{f_px}\\,(H-1-Y)/{f_px}))"
+            else:
+                fx_px = max(2, int(round((feather_pct / 100.0) * bw * 0.35)))
+                fy_px = max(2, int(round((feather_pct / 100.0) * bh * 0.35)))
+                alpha_expr = f"255*min(1\\,min(min(X\\,W-1-X)/{fx_px}\\,min(Y\\,H-1-Y)/{fy_px}))"
+            fx_core += f",format=yuva420p,geq=lum='lum(X\\,Y)':cb='cb(X\\,Y)':cr='cr(X\\,Y)':a='{alpha_expr}'"
+
         nxt = f"[vb{b_idx}]"
         fc.append(
             f"{cur}split=2[b{b_idx}][t{b_idx}];"
-            f"[t{b_idx}]crop={bw}:{bh}:{bx}:{by},gblur=sigma={sigma}[bl{b_idx}];"
+            f"[t{b_idx}]crop={bw}:{bh}:{bx}:{by},{fx_core}[bl{b_idx}];"
             f"[b{b_idx}][bl{b_idx}]overlay={bx}:{by}{nxt}"
         )
         cur = nxt
 
-    # Custom Font / Default Font ASS Subtitles (Locked to Blur Zone)
+    # Custom Font / Default Font ASS Subtitles (Canonical + Legacy Keys & CapCut Styles)
     sub_cfg = cfg.get("subtitle", {})
-    custom_font = cfg.get("customFont", {})
+    custom_font = cfg.get("customFont") or {}
     default_font = "Inter" if target_lang == "en" else "Noto Sans Myanmar"
-    font_name = (custom_font.get("name") if custom_font.get("enabled") and custom_font.get("name") else None) or sub_cfg.get("fontFamily", default_font)
-    font_px = max(24, int(round(float(sub_cfg.get("fontSize", 16)) * (out_w / 640.0) * 1.30)))
-    primary_col = hex_to_ass_color(sub_cfg.get("color", "#ffffff"))
-    bold_flag = -1 if sub_cfg.get("bold", True) else 0
-    outline_px = 4 if sub_cfg.get("outline", True) else 0
-    lock_blur = sub_cfg.get("lockToBlurZone", True) and cfg.get("blurEnabled", True)
-    center_y_pct = (float(bb.get("y", 82)) + float(bb.get("height", 13)) / 2.0) if lock_blur else float(sub_cfg.get("yOffsetPct", 91))
+    sub_font_choice = cfg.get("subtitleFontFamily") or sub_cfg.get("fontFamily", default_font)
+    font_name = (
+        custom_font.get("name")
+        if custom_font.get("enabled") and custom_font.get("name") and sub_font_choice == "Custom"
+        else None
+    ) or (default_font if sub_font_choice == "Custom" else sub_font_choice)
+
+    sub_preset = str(cfg.get("subtitlePreset") or sub_cfg.get("preset") or "classic-white")
+    sub_size = float(cfg.get("subtitleFontSize", sub_cfg.get("fontSize", 16)))
+    font_px = max(24, int(round(sub_size * (out_w / 640.0) * 1.30)))
+    primary_col = hex_to_ass_color(str(cfg.get("subtitleColor") or sub_cfg.get("color", "#ffffff")))
+    bold_on = bool(cfg["subtitleBold"]) if "subtitleBold" in cfg else bool(sub_cfg.get("bold", True))
+    bold_flag = -1 if bold_on else 0
+    outline_on = bool(cfg["subtitleOutline"]) if "subtitleOutline" in cfg else bool(sub_cfg.get("outline", True))
+    outline_w = int(round(float(cfg.get("subtitleOutlineWidth", 3 if outline_on else 0))))
+    shadow_px = int(round(float(cfg.get("subtitleShadow", 2 if outline_on else 0))))
+    default_bg = 80 if sub_preset == "tiktok-pill" else (65 if sub_preset == "cinema-box" else 0)
+    bg_opacity = clamp_f(float(cfg.get("subtitleBgOpacity", default_bg)), 0.0, 100.0)
+    spacing = float(cfg.get("subtitleLetterSpacing", 0)) * 0.6
+
+    if bg_opacity > 1.0:
+        ass_alpha = int(round((1.0 - bg_opacity / 100.0) * 255))
+        border_style = 3
+        outline_col = f"&H{ass_alpha:02X}000000"
+        back_col = f"&H{ass_alpha:02X}000000"
+        eff_outline = max(outline_w, 8)
+        eff_shadow = 0
+    else:
+        border_style = 1
+        outline_col = "&H00000000"
+        back_col = "&H8022E54A" if sub_preset == "neon-glow" else "&H80000000"
+        eff_outline = max(0, outline_w)
+        eff_shadow = max(0, shadow_px)
+
+    lock_blur = (
+        bool(cfg["lockToBlurZone"]) if "lockToBlurZone" in cfg else bool(sub_cfg.get("lockToBlurZone", True))
+    ) and blur_enabled
+    manual_y = float(cfg.get("subtitleManualY", sub_cfg.get("yOffsetPct", 91)))
+    center_y_pct = (float(bb.get("y", 82)) + float(bb.get("height", 13)) / 2.0) if lock_blur else manual_y
     margin_v = max(16, int(round(((100.0 - center_y_pct) / 100.0) * out_h - (font_px * 0.5))))
 
     ass_path = work / "subs.ass"
     ass_text = (
         f"[Script Info]\nScriptType: v4.00+\nPlayResX: {out_w}\nPlayResY: {out_h}\nWrapStyle: 2\n"
         f"[V4+ Styles]\nFormat: Name,Fontname,Fontsize,PrimaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding\n"
-        f"Style: Default,{font_name},{font_px},{primary_col},&H00000000,&H80000000,{bold_flag},0,0,0,100,100,0,0,1,{outline_px},2,2,40,40,{margin_v},1\n"
+        f"Style: Default,{font_name},{font_px},{primary_col},{outline_col},{back_col},{bold_flag},0,0,0,100,100,{spacing:.1f},0,{border_style},{eff_outline},{eff_shadow},2,40,40,{margin_v},1\n"
         f"[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
         + "\n".join(ass_events)
     )
