@@ -62,6 +62,7 @@ jobs:
           gh release download "$JOB_TAG" -p "cookies.txt" -D work/ || true
           gh release download "$JOB_TAG" -p "logo.png" -D work/ || true
           gh release download "$JOB_TAG" -p "custom_font.*" -D ~/.local/share/fonts/ || true
+          gh release download "$JOB_TAG" -p "lut.cube" -D work/ || true
           fc-cache -f
 
       - name: Run Part Worker (Auto-ASR or Edge-TTS + FFmpeg)

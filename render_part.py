@@ -45,7 +45,9 @@ def run_auto_asr_part(manifest: dict, part_spec: dict, part_num: str, work: Path
     out_json.write_text(json.dumps({"part": part_num, "cues": cues}, ensure_ascii=False), encoding="utf-8")
 
 
-async def synth_part_edge_tts(lines: list[dict], voice: str, rate_str: str, work: Path) -> list[Path]:
+async def synth_part_edge_tts(
+    lines: list[dict], voice: str, rate_str: str, work: Path, pitch_str: str = "+0Hz"
+) -> list[Path]:
     sem = asyncio.Semaphore(12)
 
     async def one(idx: int, text: str) -> Path:
@@ -54,7 +56,7 @@ async def synth_part_edge_tts(lines: list[dict], voice: str, rate_str: str, work
         async with sem:
             for attempt in range(3):
                 try:
-                    comm = edge_tts.Communicate(text=clean, voice=voice, rate=rate_str)
+                    comm = edge_tts.Communicate(text=clean, voice=voice, rate=rate_str, pitch=pitch_str)
                     chunks = [c["data"] async for c in comm.stream() if c["type"] == "audio"]
                     if chunks:
                         out_mp3.write_bytes(b"".join(chunks))
@@ -140,10 +142,15 @@ def main():
     target_lang = cfg.get("targetLanguage") or cfg.get("stage3Language") or "my"
     default_voice = "en-US-GuyNeural" if target_lang == "en" else "my-MM-ThihaNeural"
     default_speed = 1.10 if target_lang == "en" else 1.33
-    voice = cfg.get("edgeVoice") or default_voice
+    voice = cfg.get("voice") or cfg.get("edgeVoice") or default_voice
     speed = max(0.75, min(1.60, float(cfg.get("voiceSpeed", default_speed))))
     rate_str = f"{int(round((speed - 1.0) * 100)):+d}%"
-    mp3_files = asyncio.run(synth_part_edge_tts(lines, voice, rate_str, work))
+    try:
+        pitch_hz = max(-50, min(50, int(round(float(cfg.get("voicePitch", 0) or 0)))))
+    except (TypeError, ValueError):
+        pitch_hz = 0
+    pitch_str = f"{pitch_hz:+d}Hz"
+    mp3_files = asyncio.run(synth_part_edge_tts(lines, voice, rate_str, work, pitch_str))
 
     # 2. Probe Exact TTS Durations -> 0.50x-1.50x Speed Sync & Single-Line ASS Subtitles
     segments, ass_events, cat_audio = [], [], []
