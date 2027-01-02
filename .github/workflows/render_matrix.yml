@@ -19,11 +19,14 @@ on:
 
 permissions:
   contents: write
+  packages: read
 
 jobs:
   process_parts:
     name: Part ${{ matrix.part_num }} (${{ inputs.mode }})
     runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/koleaf2026-cmyk/leaf-cloud-renderer:latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -34,57 +37,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: setup-python-311
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: setup-node-for-ytdlp
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-
-      - name: Install FFmpeg, Fonts & Latest Nightly yt-dlp + ejs
+      - name: Ensure ASR dependency when mode=asr
         env:
           MODE: ${{ inputs.mode }}
         run: |
           mkdir -p work
-          set -o pipefail
-          {
-            echo "STEP=install_deps" > work/step_meta.txt
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq ffmpeg fonts-noto-core fontconfig
-            sudo apt-get install -y -qq fonts-inter || true
-            python3 -m pip install --quiet --upgrade pip
-            python3 -m pip install --quiet --upgrade edge-tts huggingface_hub
-            python3 -m pip install --quiet -U --pre "yt-dlp[default]" yt-dlp-ejs || python3 -m pip install --quiet -U "yt-dlp[default]"
-            mkdir -p ~/.config/yt-dlp
-            printf '%s\n' '--js-runtimes node' > ~/.config/yt-dlp/config
-            if [ "$MODE" = "asr" ]; then
-              python3 -m pip install --quiet faster-whisper
-            fi
-          } 2>&1 | tee work/step_err.log
+          echo "STEP=install_deps" > work/step_meta.txt
+          if [ "$MODE" = "asr" ]; then
+            python3 -c "import faster_whisper" 2>/dev/null || python3 -m pip install --no-cache-dir --quiet faster-whisper
+          fi
 
       - name: Download Job Manifest & Custom Assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           JOB_TAG: job-${{ inputs.job_id }}
         run: |
-          mkdir -p work work/fonts ~/.local/share/fonts
+          mkdir -p work work/fonts "$HOME/.local/share/fonts"
           set -o pipefail
           {
             echo "STEP=download_manifest" > work/step_meta.txt
-            gh release download "$JOB_TAG" -p "manifest.json" -D work/ --clobber
-            gh release download "$JOB_TAG" -p "cookies.txt" -D work/ --clobber || true
-            gh release download "$JOB_TAG" -p "logo.png" -D work/ --clobber || true
-            gh release download "$JOB_TAG" -p "custom_font.*" -D work/fonts/ --clobber || true
+            gh release download "$JOB_TAG" -p "manifest.json" -D work/ -R "$GITHUB_REPOSITORY" --clobber
+            gh release download "$JOB_TAG" -p "cookies.txt" -D work/ -R "$GITHUB_REPOSITORY" --clobber || true
+            gh release download "$JOB_TAG" -p "logo.png" -D work/ -R "$GITHUB_REPOSITORY" --clobber || true
+            gh release download "$JOB_TAG" -p "custom_font.*" -D work/fonts/ -R "$GITHUB_REPOSITORY" --clobber || true
             if compgen -G "work/fonts/custom_font.*" > /dev/null; then
-              cp -f work/fonts/custom_font.* ~/.local/share/fonts/
+              cp -f work/fonts/custom_font.* "$HOME/.local/share/fonts/"
               echo "Imported custom font staged:"
               ls -lh work/fonts/custom_font.*
             fi
-            gh release download "$JOB_TAG" -p "lut.cube" -D work/ --clobber || true
-            fc-cache -f ~/.local/share/fonts || true
+            gh release download "$JOB_TAG" -p "lut.cube" -D work/ -R "$GITHUB_REPOSITORY" --clobber || true
+            fc-cache -f "$HOME/.local/share/fonts" || true
           } 2>&1 | tee work/step_err.log
 
       - name: Run Part Worker (Auto-ASR or Edge-TTS + FFmpeg)
@@ -99,23 +81,73 @@ jobs:
           echo "STEP=run_worker" > work/step_meta.txt
           python3 render_part.py "$PART_NUM" "$MODE" 2>&1 | tee work/step_err.log
 
-      - name: Upload Part Output to Temporary Release
+      - name: Upload Part Output (Direct to HF Vault for 1-Part Jobs)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JOB_ID: ${{ inputs.job_id }}
           JOB_TAG: job-${{ inputs.job_id }}
           PART_NUM: ${{ matrix.part_num }}
+          PARTS_JSON: ${{ inputs.parts_json }}
           MODE: ${{ inputs.mode }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_VAULT_REPO: ${{ secrets.HF_VAULT_REPO }}
         run: |
           mkdir -p work
           set -o pipefail
           echo "STEP=upload_output" > work/step_meta.txt
           {
             if [ "$MODE" = "asr" ]; then
-              gh release upload "$JOB_TAG" "work/asr_part_${PART_NUM}.json" --clobber
+              gh release upload "$JOB_TAG" "work/asr_part_${PART_NUM}.json" -R "$GITHUB_REPOSITORY" --clobber
             elif [ "$MODE" = "preview" ]; then
-              gh release upload "$JOB_TAG" "work/preview_done.json" --clobber
+              gh release upload "$JOB_TAG" "work/preview_done.json" -R "$GITHUB_REPOSITORY" --clobber
             else
-              gh release upload "$JOB_TAG" "work/out_part_${PART_NUM}.mp4" --clobber
+              IS_SINGLE=$(python3 -c 'import os, json; print("1" if len(json.loads(os.environ.get("PARTS_JSON") or "[1]")) == 1 else "0")')
+              if [ "$IS_SINGLE" = "1" ]; then
+                echo "Single-part job detected — uploading directly to Private HF Vault (skipping merge runner)..."
+                python3 - << 'EOF'
+          import os, json
+          from pathlib import Path
+          from huggingface_hub import HfApi
+
+          job_id = os.environ["JOB_ID"]
+          part_num = os.environ["PART_NUM"]
+          hf_token = os.environ["HF_TOKEN"]
+          hf_repo = os.environ["HF_VAULT_REPO"]
+          mp4_path = Path(f"work/out_part_{part_num}.mp4")
+          if not mp4_path.exists():
+              raise RuntimeError(f"Rendered file missing: {mp4_path}")
+
+          manifest_path = Path("work/manifest.json")
+          title = f"Dubbed_{job_id}"
+          if manifest_path.exists():
+              try:
+                  title = json.loads(manifest_path.read_text(encoding="utf-8")).get("title", title)
+              except Exception:
+                  pass
+
+          size_bytes = mp4_path.stat().st_size
+          vault_path = f"videos/FINAL_{job_id}.mp4"
+          api = HfApi(token=hf_token)
+          api.upload_file(
+              path_or_fileobj=str(mp4_path),
+              path_in_repo=vault_path,
+              repo_id=hf_repo,
+              repo_type="dataset",
+              commit_message=f"Store single-part video for job {job_id}"
+          )
+          meta = {
+              "job_id": job_id,
+              "vault_path": vault_path,
+              "size_bytes": size_bytes,
+              "title": title,
+          }
+          Path("work/vault_done.json").write_text(json.dumps(meta), encoding="utf-8")
+          print(f"Uploaded {size_bytes} bytes directly to {vault_path}")
+          EOF
+                gh release upload "$JOB_TAG" "work/vault_done.json" -R "$GITHUB_REPOSITORY" --clobber
+              else
+                gh release upload "$JOB_TAG" "work/out_part_${PART_NUM}.mp4" -R "$GITHUB_REPOSITORY" --clobber
+              fi
             fi
           } 2>&1 | tee work/step_err.log
 
@@ -151,29 +183,25 @@ jobs:
           fi
           if [ "$MODE" = "asr" ]; then
             cp work/runner_error.json "work/asr_error_part_${PART_NUM}.json"
-            gh release upload "$JOB_TAG" "work/asr_error_part_${PART_NUM}.json" --clobber || true
+            gh release upload "$JOB_TAG" "work/asr_error_part_${PART_NUM}.json" -R "$GITHUB_REPOSITORY" --clobber || true
           elif [ "$MODE" = "preview" ]; then
             cp work/runner_error.json "work/preview_error.json"
-            gh release upload "$JOB_TAG" "work/preview_error.json" --clobber || true
+            gh release upload "$JOB_TAG" "work/preview_error.json" -R "$GITHUB_REPOSITORY" --clobber || true
           else
             cp work/runner_error.json "work/render_error_part_${PART_NUM}.json"
-            gh release upload "$JOB_TAG" "work/render_error_part_${PART_NUM}.json" --clobber || true
+            gh release upload "$JOB_TAG" "work/render_error_part_${PART_NUM}.json" -R "$GITHUB_REPOSITORY" --clobber || true
           fi
 
   merge_and_vault:
     name: Lightning Merge -> Private Hugging Face Vault
     needs: process_parts
-    if: ${{ inputs.mode == 'render' || inputs.mode == '' }}
+    if: ${{ (inputs.mode == 'render' || inputs.mode == '') && inputs.parts_json != '[1]' && inputs.parts_json != '["1"]' && inputs.parts_json != '[ 1 ]' }}
     runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/koleaf2026-cmyk/leaf-cloud-renderer:latest
     timeout-minutes: 30
 
     steps:
-      - name: Free Extra Runner SSD (~30 GB Free for 6-7h Video Merge) & Install Tools
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-          pip install --quiet --upgrade huggingface_hub
-
       - name: Download All Parts, Stream-Copy Into 1 Single MP4 & Upload to Private HF Vault
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -183,12 +211,13 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_VAULT_REPO: ${{ secrets.HF_VAULT_REPO }}
         run: |
+          set -euo pipefail
           mkdir -p work/parts
-          gh release download "$JOB_TAG" -p "manifest.json" -D work/
-          gh release download "$JOB_TAG" -p "out_part_*.mp4" -D work/parts/
+          gh release download "$JOB_TAG" -p "manifest.json" -D work/ -R "$GITHUB_REPOSITORY" --clobber
+          gh release download "$JOB_TAG" -p "out_part_*.mp4" -D work/parts/ -R "$GITHUB_REPOSITORY" --clobber
 
           python3 - << 'EOF'
-          import os, json, subprocess
+          import os, json, shutil, subprocess
           from pathlib import Path
           from huggingface_hub import HfApi
 
@@ -198,27 +227,24 @@ jobs:
           parts = sorted(json.loads(os.environ["PARTS_JSON"]))
           manifest = json.loads(Path("work/manifest.json").read_text(encoding="utf-8"))
 
-          concat_txt = Path("work/concat.txt")
-          valid_lines = []
-          for p in parts:
-              fp = Path(f"work/parts/out_part_{p}.mp4")
-              if fp.exists():
-                  valid_lines.append(f"file '{fp.resolve().as_posix()}'")
-          if not valid_lines:
+          part_files = [Path(f"work/parts/out_part_{p}.mp4") for p in parts if Path(f"work/parts/out_part_{p}.mp4").exists()]
+          if not part_files:
               raise RuntimeError("No rendered part MP4s found to merge.")
-          concat_txt.write_text("\n".join(valid_lines), encoding="utf-8")
 
           final_mp4 = Path(f"work/FINAL_{job_id}.mp4")
-          subprocess.run([
-              "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-              "-f", "concat", "-safe", "0", "-i", str(concat_txt),
-              "-c", "copy", "-movflags", "+faststart", str(final_mp4)
-          ], check=True)
-
-          for p in parts:
-              fp = Path(f"work/parts/out_part_{p}.mp4")
-              if fp.exists():
-                  fp.unlink()
+          if len(part_files) == 1:
+              shutil.move(str(part_files[0]), str(final_mp4))
+          else:
+              concat_txt = Path("work/concat.txt")
+              concat_txt.write_text("\n".join(f"file '{fp.resolve().as_posix()}'" for fp in part_files), encoding="utf-8")
+              subprocess.run([
+                  "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                  "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+                  "-c", "copy", "-movflags", "+faststart", str(final_mp4)
+              ], check=True)
+              for fp in part_files:
+                  if fp.exists():
+                      fp.unlink()
 
           size_bytes = final_mp4.stat().st_size
           api = HfApi(token=hf_token)
@@ -240,9 +266,10 @@ jobs:
           Path("work/vault_done.json").write_text(json.dumps(meta), encoding="utf-8")
           EOF
 
-          gh release upload "$JOB_TAG" "work/vault_done.json" --clobber
+          gh release upload "$JOB_TAG" "work/vault_done.json" -R "$GITHUB_REPOSITORY" --clobber
           python3 - << 'EOF'
           import os, json, subprocess
+          repo = os.environ["GITHUB_REPOSITORY"]
           for p in json.loads(os.environ["PARTS_JSON"]):
-              subprocess.run(["gh", "release", "delete-asset", os.environ["JOB_TAG"], f"out_part_{p}.mp4", "-y"], check=False)
+              subprocess.run(["gh", "release", "delete-asset", os.environ["JOB_TAG"], f"out_part_{p}.mp4", "-R", repo, "-y"], check=False)
           EOF
