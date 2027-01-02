@@ -53,7 +53,7 @@ jobs:
           {
             echo "STEP=install_deps" > work/step_meta.txt
             sudo apt-get update -qq
-            sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-padauk fontconfig
+            sudo apt-get install -y -qq ffmpeg fonts-noto-core fontconfig
             sudo apt-get install -y -qq fonts-inter || true
             python3 -m pip install --quiet --upgrade pip
             python3 -m pip install --quiet --upgrade edge-tts huggingface_hub
@@ -70,16 +70,21 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           JOB_TAG: job-${{ inputs.job_id }}
         run: |
-          mkdir -p work ~/.local/share/fonts
+          mkdir -p work work/fonts ~/.local/share/fonts
           set -o pipefail
           {
             echo "STEP=download_manifest" > work/step_meta.txt
             gh release download "$JOB_TAG" -p "manifest.json" -D work/ --clobber
             gh release download "$JOB_TAG" -p "cookies.txt" -D work/ --clobber || true
             gh release download "$JOB_TAG" -p "logo.png" -D work/ --clobber || true
-            gh release download "$JOB_TAG" -p "custom_font.*" -D ~/.local/share/fonts/ --clobber || true
+            gh release download "$JOB_TAG" -p "custom_font.*" -D work/fonts/ --clobber || true
+            if compgen -G "work/fonts/custom_font.*" > /dev/null; then
+              cp -f work/fonts/custom_font.* ~/.local/share/fonts/
+              echo "Imported custom font staged:"
+              ls -lh work/fonts/custom_font.*
+            fi
             gh release download "$JOB_TAG" -p "lut.cube" -D work/ --clobber || true
-            fc-cache -f || true
+            fc-cache -f ~/.local/share/fonts || true
           } 2>&1 | tee work/step_err.log
 
       - name: Run Part Worker (Auto-ASR or Edge-TTS + FFmpeg)

@@ -275,6 +275,168 @@ def hex_to_ass_color(hex_str: str) -> str:
     return f"&H00{b.upper()}{g.upper()}{r.upper()}"
 
 
+def escape_ffmpeg_filter_path(path: Path) -> str:
+    """Escapes a POSIX file/directory path for use inside an FFmpeg single-quoted filter option."""
+    s = path.resolve().as_posix()
+    return s.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+
+
+def _decode_sfnt_name_string(raw: bytes, platform_id: int, encoding_id: int) -> str:
+    try:
+        if platform_id == 3 or platform_id == 0:
+            return raw.decode("utf-16-be", errors="ignore").strip("\x00 ").strip()
+        if platform_id == 1 and encoding_id == 0:
+            return raw.decode("mac_roman", errors="ignore").strip("\x00 ").strip()
+        return raw.decode("latin-1", errors="ignore").strip("\x00 ").strip()
+    except Exception:
+        return ""
+
+
+def read_sfnt_font_names(font_path: Path) -> tuple[str, str]:
+    """Reads (family, subfamily) from a TTF/OTF file's binary SFNT 'name' table without external deps."""
+    try:
+        data = font_path.read_bytes()
+        if len(data) < 12:
+            return ("", "")
+        sfnt_version, num_tables = struct.unpack_from(">IH", data, 0)
+        if sfnt_version not in (0x00010000, 0x4F54544F, 0x74727565):  # TrueType, OTTO, 'true'
+            return ("", "")
+        name_offset = None
+        name_len = 0
+        for i in range(num_tables):
+            rec_off = 12 + i * 16
+            if rec_off + 16 > len(data):
+                break
+            tag = data[rec_off:rec_off + 4]
+            if tag == b"name":
+                _, tbl_off, tbl_len = struct.unpack_from(">III", data, rec_off + 4)
+                name_offset, name_len = tbl_off, tbl_len
+                break
+        if name_offset is None or name_offset + 6 > len(data):
+            return ("", "")
+        _, count, string_offset = struct.unpack_from(">HHH", data, name_offset)
+        storage = name_offset + string_offset
+        if storage > len(data) or storage > name_offset + name_len:
+            return ("", "")
+
+        found: dict[int, str] = {}
+        # Prefer Windows Unicode English (platform 3, enc 1/10, lang 0x0409), then any Unicode, then Mac Roman.
+        def _rank(pid: int, eid: int, lid: int) -> int:
+            if pid == 3 and eid in (1, 10) and lid == 0x0409:
+                return 3
+            if pid == 3 and eid in (1, 10):
+                return 2
+            if pid == 0:
+                return 2
+            if pid == 1 and eid == 0:
+                return 1
+            return 0
+
+        ranks: dict[int, int] = {}
+        for i in range(count):
+            rec_off = name_offset + 6 + i * 12
+            if rec_off + 12 > len(data):
+                break
+            pid, eid, lid, nid, length, offset = struct.unpack_from(">HHHHHH", data, rec_off)
+            if nid not in (1, 2, 16, 17):
+                continue
+            r = _rank(pid, eid, lid)
+            if r <= 0 or r < ranks.get(nid, 0):
+                continue
+            s_start = storage + offset
+            s_end = s_start + length
+            if s_end > len(data):
+                continue
+            decoded = _decode_sfnt_name_string(data[s_start:s_end], pid, eid)
+            if decoded:
+                found[nid] = decoded
+                ranks[nid] = r
+
+        family = found.get(16) or found.get(1) or ""
+        subfamily = found.get(17) or found.get(2) or ""
+        return (family, subfamily)
+    except Exception:
+        return ("", "")
+
+
+def resolve_custom_font_for_ass(
+    custom_font_cfg: dict,
+    font_dirs: list[Path],
+    fallback_font: str,
+    requested_bold: bool,
+) -> dict:
+    """Finds the imported custom_font.* file, extracts its real internal family name for libass, and returns style metadata."""
+    enabled = bool(custom_font_cfg.get("enabled", True))
+    requested_name = str(custom_font_cfg.get("name") or "").strip().replace(",", " ")
+    font_exts = (".ttf", ".otf", ".ttc", ".woff2", ".woff")
+
+    matched_file: Path | None = None
+    if enabled:
+        for d in font_dirs:
+            if not d or not d.exists():
+                continue
+            candidates = sorted(
+                [p for p in d.glob("custom_font.*") if p.is_file() and p.suffix.lower() in font_exts and p.stat().st_size > 256],
+                key=lambda p: (0 if p.suffix.lower() in (".ttf", ".otf") else 1, -p.stat().st_size),
+            )
+            if candidates:
+                matched_file = candidates[0]
+                break
+
+    if matched_file is None:
+        family = fallback_font
+        return {
+            "family": family,
+            "style": "",
+            "file": None,
+            "fontsdir": None,
+            "is_custom": False,
+            "bold_flag": -1 if requested_bold else 0,
+        }
+
+    detected_family = ""
+    detected_style = ""
+    if shutil.which("fc-query"):
+        try:
+            proc = subprocess.run(
+                ["fc-query", "--format=%{family[0]}\n%{style[0]}\n", str(matched_file)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if proc.returncode == 0:
+                lines = [ln.strip() for ln in proc.stdout.splitlines()]
+                if lines and lines[0]:
+                    detected_family = lines[0].split(",")[0].strip()
+                if len(lines) > 1 and lines[1]:
+                    detected_style = lines[1].split(",")[0].strip()
+        except Exception:
+            pass
+
+    if not detected_family:
+        sfnt_family, sfnt_style = read_sfnt_font_names(matched_file)
+        if sfnt_family:
+            detected_family = sfnt_family
+        if not detected_style and sfnt_style:
+            detected_style = sfnt_style
+
+    final_family = (detected_family or requested_name or fallback_font).replace(",", " ").strip()
+    style_lower = detected_style.lower()
+    # Static Bold/Black/Heavy font files already carry bold glyph outlines; avoid libass faux double-bolding.
+    is_static_bold = any(tok in style_lower for tok in ("bold", "black", "heavy", "extrabold", "semibold"))
+    bold_flag = 0 if is_static_bold else (-1 if requested_bold else 0)
+
+    return {
+        "family": final_family,
+        "style": detected_style,
+        "file": matched_file,
+        "fontsdir": matched_file.parent,
+        "is_custom": True,
+        "bold_flag": bold_flag,
+    }
+
+
+
 MYANMAR_CLAUSE_MARKERS = (
     "ပေမယ့်", "လိုက်တဲ့", "သွားတဲ့", "နေတဲ့", "ခဲ့တဲ့", "လာတဲ့",
     "ပြီး", "တဲ့", "တော့", "မှာ", "ကို", "နဲ့", "လို့", "ရင်", "တုန်း", "တွေ", "များ", "က",
@@ -1131,16 +1293,10 @@ def main():
             )
         cur = nxt
 
-    # Custom Font-First ASS Subtitles (falls back to system glyph font only if none uploaded)
+    # Custom Font-First ASS Subtitles (loads imported custom_font.* directly via fontsdir & real SFNT family name)
     sub_cfg = cfg.get("subtitle", {})
     custom_font = cfg.get("customFont") or {}
     fallback_font = "Inter" if target_lang == "en" else "Noto Sans Myanmar"
-    font_name = (
-        str(custom_font.get("name")).strip()
-        if custom_font.get("enabled", True) and str(custom_font.get("name") or "").strip()
-        else fallback_font
-    )
-
     sub_preset = str(cfg.get("subtitlePreset") or sub_cfg.get("preset") or "classic-white")
     sub_size = float(cfg.get("subtitleFontSize", sub_cfg.get("fontSize", 16)))
     is_portrait = out_h > out_w * 1.05
@@ -1148,7 +1304,21 @@ def main():
     font_px = max(24, int(round(sub_size * (out_w / 640.0) * portrait_scale_boost * 1.30)))
     primary_col = hex_to_ass_color(str(cfg.get("subtitleColor") or sub_cfg.get("color", "#ffffff")))
     bold_on = bool(cfg["subtitleBold"]) if "subtitleBold" in cfg else bool(sub_cfg.get("bold", True))
-    bold_flag = -1 if bold_on else 0
+    resolved_font = resolve_custom_font_for_ass(
+        custom_font,
+        [work / "fonts", Path.home() / ".local" / "share" / "fonts", work],
+        fallback_font,
+        bold_on,
+    )
+    font_name = resolved_font["family"]
+    bold_flag = resolved_font["bold_flag"]
+    if resolved_font["is_custom"]:
+        print(
+            f"[font] Using imported custom font: family='{font_name}' style='{resolved_font['style']}' file='{resolved_font['file']}'",
+            flush=True,
+        )
+    else:
+        print(f"[font] No custom font asset found; using fallback '{font_name}'", flush=True)
     outline_on = bool(cfg["subtitleOutline"]) if "subtitleOutline" in cfg else bool(sub_cfg.get("outline", True))
     outline_w = int(round(float(cfg.get("subtitleOutlineWidth", 3 if outline_on else 0))))
     shadow_px = int(round(float(cfg.get("subtitleShadow", 2 if outline_on else 0))))
@@ -1206,7 +1376,13 @@ def main():
         + "\n".join(ass_events)
     )
     ass_path.write_text(ass_text, encoding="utf-8")
-    fc.append(f"{cur}ass='{ass_path.as_posix()}'[vsub]")
+    if resolved_font["fontsdir"] is not None:
+        esc_fontsdir = escape_ffmpeg_filter_path(resolved_font["fontsdir"])
+        esc_ass = escape_ffmpeg_filter_path(ass_path)
+        fc.append(f"{cur}ass='{esc_ass}':fontsdir='{esc_fontsdir}'[vsub]")
+    else:
+        esc_ass = escape_ffmpeg_filter_path(ass_path)
+        fc.append(f"{cur}ass='{esc_ass}'[vsub]")
     cur = "[vsub]"
 
     # Upper-Right Static PNG Logo Overlay (Never Mirrored)
