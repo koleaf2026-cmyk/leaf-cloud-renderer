@@ -8,6 +8,7 @@ import struct
 import shutil
 import asyncio
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import edge_tts
 
@@ -105,18 +106,195 @@ def _slice_local_video_with_ffmpeg(src_path: Path, start_sec: float, end_sec: fl
             str(out_path),
         ], check=True)
     else:
+        # Fast keyframe stream-copy fallback (zero video re-encoding).
         subprocess.run([
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-ss", f"{start_sec:.2f}",
             "-t", f"{span:.2f}",
             "-i", str(src_path),
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "128k",
+            "-c", "copy", "-avoid_negative_ts", "make_zero",
             "-movflags", "+faststart",
             str(out_path),
         ], check=True)
     return out_path
+
+
+class SequentialFrameReader:
+    """O(1)-memory streaming rawvideo frame reader that mimics Dub 5.tsx GOP streaming & frame reuse."""
+
+    def __init__(self, src_mp4: Path, width: int, height: int, fps: int, need_scale: bool = False):
+        self.src_mp4 = src_mp4
+        self.width = max(2, int(width))
+        self.height = max(2, int(height))
+        self.fps = max(1, int(fps))
+        self.need_scale = need_scale
+        self.frame_bytes = (self.width * self.height * 3) // 2  # yuv420p
+        self._proc: subprocess.Popen | None = None
+        self._seek_sec = 0.0
+        self._cur_idx = -1
+        self._cur_buf = bytearray(self.frame_bytes)
+        self._cur_mv = memoryview(self._cur_buf)
+        self._tmp_buf = bytearray(self.frame_bytes)
+        self._eof = False
+
+    def _read_exact(self, buf: bytearray) -> bool:
+        if self._proc is None or self._proc.stdout is None:
+            return False
+        mv = memoryview(buf)
+        got = 0
+        total = len(buf)
+        while got < total:
+            n = self._proc.stdout.readinto(mv[got:])
+            if not n:
+                return False
+            got += n
+        return True
+
+    def _open_at(self, seek_sec: float) -> None:
+        self.close()
+        self._seek_sec = max(0.0, float(seek_sec))
+        vf_parts = [f"fps={self.fps}"]
+        if self.need_scale:
+            vf_parts.append(f"scale={self.width}:{self.height}:flags=fast_bilinear")
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-threads", "2",
+            "-ss", f"{self._seek_sec:.3f}",
+            "-i", str(self.src_mp4),
+            "-an", "-sn",
+            "-vf", ",".join(vf_parts),
+            "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1",
+        ]
+        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self._cur_idx = -1
+        self._eof = False
+
+    def _cur_time(self) -> float:
+        return self._seek_sec + (self._cur_idx / self.fps)
+
+    def get_frame_at(self, target_sec: float) -> memoryview | None:
+        t = max(0.0, float(target_sec))
+        # Re-seek if no decoder yet, target moved backward (overlapping cues), or large forward skip (>8s).
+        if (
+            self._proc is None
+            or (self._cur_idx >= 0 and t < self._cur_time() - (0.5 / self.fps))
+            or (self._cur_idx >= 0 and (t - self._cur_time()) > 8.0)
+            or (self._cur_idx < 0 and (t - self._seek_sec) > 8.0)
+        ):
+            self._open_at(t)
+
+        target_rel_idx = max(0, int(round((t - self._seek_sec) * self.fps)))
+        if self._cur_idx == target_rel_idx and self._cur_idx >= 0:
+            return self._cur_mv
+        if self._eof:
+            return self._cur_mv if self._cur_idx >= 0 else None
+
+        while self._cur_idx < target_rel_idx:
+            if not self._read_exact(self._tmp_buf):
+                self._eof = True
+                break
+            # Swap references to avoid copying 3MB buffers per frame.
+            self._cur_buf, self._tmp_buf = self._tmp_buf, self._cur_buf
+            self._cur_mv = memoryview(self._cur_buf)
+            self._cur_idx += 1
+
+        return self._cur_mv if self._cur_idx >= 0 else None
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def stream_retimed_segments_to_stdin(
+    src_mp4: Path,
+    frame_w: int,
+    frame_h: int,
+    need_scale: bool,
+    fps: int,
+    segments: list[dict],
+    dl_start: float,
+    enc_stdin,
+) -> int:
+    """Streams exact retimed/held YUV420p frames sequentially into the single encoder FFmpeg stdin."""
+    reader = SequentialFrameReader(src_mp4, frame_w, frame_h, fps, need_scale=need_scale)
+    out_frame_idx = 0
+    timeline_cursor = 0.0
+    last_good: bytes | None = None
+    try:
+        for seg in segments:
+            s0 = max(0.0, float(seg["srcStart"]) - dl_start)
+            s1 = max(s0 + 0.05, float(seg["srcEnd"]) - dl_start)
+            rate = max(0.1, float(seg["rate"]))
+            slot_dur = max(0.04, float(seg["slotDur"]))
+            timeline_cursor += slot_dur
+            seg_end_frame = int(round(timeline_cursor * fps))
+            n_out = max(1, seg_end_frame - out_frame_idx)
+
+            for k in range(n_out):
+                want_t = min(s1, s0 + (k / fps) * rate)
+                frame = reader.get_frame_at(want_t)
+                if frame is not None:
+                    enc_stdin.write(frame)
+                    last_good = frame
+                elif last_good is not None:
+                    enc_stdin.write(last_good)
+                else:
+                    # Safety fallback: mid-gray silence frame only if source starts completely empty.
+                    enc_stdin.write(b"\x80" * reader.frame_bytes)
+                out_frame_idx += 1
+    except BrokenPipeError:
+        pass
+    finally:
+        reader.close()
+    return out_frame_idx
+
+
+def _probe_and_pad_tts_cue(args: tuple[int, Path, dict, Path]) -> tuple[int, float, dict, Path]:
+    idx, mp3_path, ln, work = args
+    pr = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(mp3_path)],
+        capture_output=True, text=True,
+    )
+    tts_dur = max(0.35, float(pr.stdout.strip() or 1.5))
+    s_start = float(ln["start"])
+    s_end = max(s_start + 0.4, float(ln["end"]))
+    src_span = s_end - s_start
+    rate = min(1.50, max(0.50, src_span / tts_dur))
+    slot_dur = max(tts_dur + 0.08, src_span / 1.50) if (src_span / tts_dur) > 1.50 else (tts_dur + 0.08)
+    padded_wav = work / f"pad_{idx:04d}.wav"
+    subprocess.run([
+        "ffmpeg", "-y", "-loglevel", "error", "-i", str(mp3_path),
+        "-af", f"apad=whole_dur={slot_dur:.3f}", "-ar", "48000", "-ac", "2", str(padded_wav),
+    ], check=True)
+    seg = {"srcStart": s_start, "srcEnd": s_end, "rate": round(rate, 4), "slotDur": round(slot_dur, 4)}
+    return (idx, tts_dur, seg, padded_wav)
+
+
+def compute_fast_blur_dims(w: int, h: int, sigma: float, min_dim: int = 8) -> tuple[int, int, float, int]:
+    """Computes downscaled dimensions and scaled sigma for visually identical, ~10-16x faster CPU gblur."""
+    ds = 4 if sigma >= 8.0 else (2 if sigma >= 4.0 else 1)
+    if ds == 1 or min(w, h) < 24:
+        return (w, h, max(0.5, sigma), 1)
+    dw = max(min_dim, int(round(w / ds / 2.0) * 2))
+    dh = max(min_dim, int(round(h / ds / 2.0) * 2))
+    eff_ds_x = w / max(1.0, float(dw))
+    eff_ds_y = h / max(1.0, float(dh))
+    eff_ds = max(1.0, (eff_ds_x + eff_ds_y) * 0.5)
+    return (dw, dh, max(0.8, sigma / eff_ds), ds)
 
 
 def run_auto_asr_part(manifest: dict, part_spec: dict, part_num: str, work: Path):
@@ -949,31 +1127,18 @@ def main():
     pitch_str = f"{pitch_hz:+d}Hz"
     mp3_files = asyncio.run(synth_part_edge_tts(lines, voice, rate_str, work, pitch_str))
 
-    # 2. Probe Exact TTS Durations -> 0.50x-1.50x Speed Sync
+    # 2. Parallel Probe Exact TTS Durations + Pad WAVs -> 0.50x-1.50x Speed Sync
+    probe_tasks = [(idx, mp3_path, lines[idx], work) for idx, mp3_path in enumerate(mp3_files)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = sorted(pool.map(_probe_and_pad_tts_cue, probe_tasks), key=lambda r: r[0])
+
     segments, cue_timings, cat_audio = [], [], []
     cursor = 0.0
-    for idx, mp3_path in enumerate(mp3_files):
-        pr = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(mp3_path)],
-            capture_output=True, text=True,
-        )
-        tts_dur = max(0.35, float(pr.stdout.strip() or 1.5))
-        ln = lines[idx]
-        s_start = float(ln["start"])
-        s_end = max(s_start + 0.4, float(ln["end"]))
-        src_span = s_end - s_start
-        rate = min(1.50, max(0.50, src_span / tts_dur))
-        slot_dur = max(tts_dur + 0.08, src_span / 1.50) if (src_span / tts_dur) > 1.50 else (tts_dur + 0.08)
-
-        segments.append({"srcStart": s_start, "srcEnd": s_end, "rate": round(rate, 4), "slotDur": round(slot_dur, 4)})
-        padded_wav = work / f"pad_{idx:04d}.wav"
-        subprocess.run([
-            "ffmpeg", "-y", "-loglevel", "error", "-i", str(mp3_path),
-            "-af", f"apad=whole_dur={slot_dur:.3f}", "-ar", "48000", "-ac", "2", str(padded_wav),
-        ], check=True)
+    for idx, tts_dur, seg, padded_wav in results:
+        segments.append(seg)
         cat_audio.append(f"file '{padded_wav.resolve().as_posix()}'")
-        cue_timings.append((mp3_path, cursor, tts_dur, ln["text"]))
-        cursor += slot_dur
+        cue_timings.append((mp3_files[idx], cursor, tts_dur, lines[idx]["text"]))
+        cursor += float(seg["slotDur"])
 
     aud_list = work / "aud_list.txt"
     aud_list.write_text("\n".join(cat_audio), encoding="utf-8")
@@ -989,7 +1154,7 @@ def main():
     # Optional Whole-Part RVC v2 Voice Conversion
     final_audio = maybe_run_rvc(norm_wav, cfg, work)
 
-    # 3. Acquire ONLY This 10-Min Slice (HF Vault for Manual Upload, yt-dlp for Link Fetch)
+    # 3. Acquire Source Video (Zero re-encode for HF Vault uploads — read directly via fast input seek!)
     p_start = max(0.0, float(part_spec.get("partStartSec", 0)))
     p_end = float(part_spec.get("partEndSec", p_start + 600))
     dl_start = max(0.0, p_start - 2.0)
@@ -998,14 +1163,8 @@ def main():
     src_prefix = "slice"
     src_url = str(manifest.get("sourceUrl") or "").strip()
     if src_url.startswith("vault://"):
-        vault_src = _download_vault_source_cached(src_url, work)
-        src_mp4 = _slice_local_video_with_ffmpeg(
-            vault_src,
-            dl_start,
-            dl_end,
-            work / f"{src_prefix}.mp4",
-            audio_only=False,
-        )
+        src_mp4 = _download_vault_source_cached(src_url, work)
+        dl_start = 0.0
     else:
         fmt = f"bestvideo[height<={max_h}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<={max_h}][ext=mp4]/best[height<={max_h}]/best"
         src_mp4 = _run_ytdlp_download(
@@ -1122,9 +1281,9 @@ def main():
     if fade > 1.0:
         black_lift = min(0.25, (fade / 100.0) * 0.18)
         grade_filters.append(f"curves=all='0/{black_lift:.3f} 1/1'")
-    if sharpen > 1.0:
+    if sharpen > 15.0:
         amt = min(2.0, (sharpen / 100.0) * 1.4)
-        grade_filters.append(f"unsharp=5:5:{amt:.2f}:5:5:0.0")
+        grade_filters.append(f"unsharp=3:3:{amt:.2f}:3:3:0.0")
     if vignette > 1.0:
         import math
         angle = math.pi / (6.5 - min(4.2, (vignette / 100.0) * 4.0))
@@ -1134,23 +1293,15 @@ def main():
 
     grade_chain = ",".join(grade_filters)
 
-    fc, cat_v = [], []
-    for idx, seg in enumerate(segments):
-        s0 = max(0.0, seg["srcStart"] - dl_start)
-        s1 = max(s0 + 0.1, seg["srcEnd"] - dl_start)
-        rate, slot_dur = seg["rate"], seg["slotDur"]
-        hold_sec = max(0.0, round(slot_dur - ((s1 - s0) / rate), 3))
-        ch = f"[0:v]trim=start={s0:.3f}:end={s1:.3f},setpts=(PTS-STARTPTS)/{rate:.4f}"
-        if hold_sec > 0.02:
-            ch += f",tpad=stop_mode=clone:stop_duration={hold_sec:.3f}"
-        ch += f",trim=duration={slot_dur:.3f},setpts=PTS-STARTPTS"
-        if flip:
-            ch += ",hflip"
-        ch += f"[s{idx}]"
-        fc.append(ch)
-        cat_v.append(f"[s{idx}]")
+    # Ensure rawvideo decoder dimensions are even for yuv420p piping.
+    frame_w = to_even(src_w)
+    frame_h = to_even(src_h)
+    need_dec_scale = (frame_w != src_w) or (frame_h != src_h)
 
-    fc.append(f"{''.join(cat_v)}concat=n={len(segments)}:v=1:a=0[vcat]")
+    fc: list[str] = []
+    # Single linear stream from Python frame retimer (eliminates 310-branch trim/concat filtergraph).
+    v_in = "[0:v]hflip[vcat]" if flip else "[0:v]null[vcat]"
+    fc.append(v_in)
 
     scaled_w = max(2, int(round(out_w * zoom / 2) * 2))
     scaled_h = max(2, int(round(out_h * zoom / 2) * 2))
@@ -1183,7 +1334,7 @@ def main():
         cx = max(0, min(fw - out_w, int(round(((fw - out_w) / 2.0) * (1.0 - off_x / 100.0)))))
         cy = max(0, min(fh - out_h, int(round(((fh - out_h) / 2.0) * (1.0 - off_y / 100.0)))))
         fc.append(
-            f"[vcat]fps={fps},scale={fw}:{fh}:force_original_aspect_ratio=increase,"
+            f"[vcat]scale={fw}:{fh}:force_original_aspect_ratio=increase,"
             f"crop={out_w}:{out_h}:{cx}:{cy},{grade_chain}[vgraded]"
         )
     elif fg_covers_box:
@@ -1192,22 +1343,26 @@ def main():
         crop_x = max(0, min(fg_w_even - out_w, int(round((fg_w_even - out_w) / 2.0 - pan_shift_x))))
         crop_y = max(0, min(fg_h_even - out_h, int(round((fg_h_even - out_h) / 2.0 - pan_shift_y))))
         fc.append(
-            f"[vcat]fps={fps},scale={fg_w_even}:{fg_h_even}:force_original_aspect_ratio=increase,"
+            f"[vcat]scale={fg_w_even}:{fg_h_even}:force_original_aspect_ratio=increase,"
             f"crop={out_w}:{out_h}:{crop_x}:{crop_y},{grade_chain}[vgraded]"
         )
     else:
         if canvas_bg_mode == "blur":
-            fc.append(f"[vcat]fps={fps},split=2[vf_src][vb_src]")
+            # 1/8-res Gaussian Blur BG (~100x fewer pixels on CPU, smoother optical blur).
+            bg_w = max(64, to_even(out_w / 8.0))
+            bg_h = max(64, to_even(out_h / 8.0))
+            fc.append("[vcat]split=2[vf_src][vb_src]")
             fc.append(
-                f"[vb_src]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,"
-                f"crop={out_w}:{out_h},gblur=sigma=22,eq=brightness=-0.08[vbg]"
+                f"[vb_src]scale={bg_w}:{bg_h}:force_original_aspect_ratio=increase,"
+                f"crop={bg_w}:{bg_h},gblur=sigma=3,eq=brightness=-0.08,"
+                f"scale={out_w}:{out_h}:flags=bilinear[vbg]"
             )
             fc.append(
                 f"[vf_src]scale={scaled_w}:{scaled_h}:force_original_aspect_ratio=decrease[vfg]"
             )
         else:
             fc.append(
-                f"[vcat]fps={fps},scale={scaled_w}:{scaled_h}:force_original_aspect_ratio=decrease[vfg]"
+                f"[vcat]scale={scaled_w}:{scaled_h}:force_original_aspect_ratio=decrease[vfg]"
             )
             fc.append(f"color=c=black:s={out_w}x{out_h}:r={fps}[vbg]")
         fc.append(
@@ -1268,20 +1423,29 @@ def main():
             dh = max(2, bh // block)
             fx_core = f"scale={dw}:{dh}:flags=neighbor,scale={bw}:{bh}:flags=neighbor"
         else:
-            fx_core = f"gblur=sigma={sigma}"
+            # Downscale 4x before gblur (~16x fewer pixels on CPU) then bilinear upscale.
+            bdw, bdh, bsig, bds = compute_fast_blur_dims(bw, bh, float(sigma))
+            if bds > 1:
+                fx_core = (
+                    f"scale={bdw}:{bdh}:flags=bilinear,"
+                    f"gblur=sigma={bsig:.2f}:steps=2,"
+                    f"scale={bw}:{bh}:flags=bilinear"
+                )
+            else:
+                fx_core = f"gblur=sigma={bsig:.2f}:steps=2"
 
         nxt = f"[vb{b_idx}]"
         if feather_pct > 2.0:
-            # Fast smoothstep PNG alpha mask + alphamerge (replaces slow CPU-per-pixel geq filter)
+            # Decode PNG mask ONCE and loop cached gray frame (avoids 24x/sec PNG re-decode).
             mask_path = work / f"blur_mask_{b_idx}.png"
             write_smoothstep_alpha_mask_png(mask_path, bw, bh, feather_pct, is_band=bool(box["is_band"]))
             mask_idx = next_input_idx
             next_input_idx += 1
-            extra_inputs.extend(["-framerate", str(fps), "-loop", "1", "-i", str(mask_path)])
+            extra_inputs.extend(["-i", str(mask_path)])
             fc.append(
                 f"{cur}split=2[b{b_idx}][t{b_idx}];"
                 f"[t{b_idx}]crop={bw}:{bh}:{bx}:{by},{fx_core},format=yuva420p[fg{b_idx}];"
-                f"[{mask_idx}:v]format=gray[mk{b_idx}];"
+                f"[{mask_idx}:v]format=gray,loop=loop=-1:size=1:start=0,setpts=N/({fps}*TB)[mk{b_idx}];"
                 f"[fg{b_idx}][mk{b_idx}]alphamerge[bl{b_idx}];"
                 f"[b{b_idx}][bl{b_idx}]overlay={bx}:{by}:shortest=1{nxt}"
             )
@@ -1403,14 +1567,54 @@ def main():
     out_mp4 = work / f"out_part_{part_num}.mp4"
     cmd_ff = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-threads", "4",
-        "-i", str(src_mp4), "-i", str(final_audio), *extra_inputs,
+        "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{frame_w}x{frame_h}", "-r", str(fps),
+        "-i", "pipe:0",
+        "-i", str(final_audio),
+        *extra_inputs,
         "-filter_complex", ";".join(fc), "-map", "[vout]", "-map", "1:a:0",
-        "-c:v", "libx264", "-preset", "superfast",
+        "-c:v", "libx264", "-preset", "superfast", "-g", str(fps * 2),
         "-b:v", enc_params["bitrate"], "-maxrate", enc_params["maxrate"], "-bufsize", enc_params["bufsize"],
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
         "-shortest", "-movflags", "+faststart", str(out_mp4),
     ]
-    subprocess.run(cmd_ff, check=True)
+    print(
+        f"[render] Streaming {len(segments)} segment(s) -> {out_w}x{out_h}@{fps}fps "
+        f"(src {src_w}x{src_h}, blur_boxes={len(blur_boxes)}, custom_font={resolved_font['is_custom']})",
+        flush=True,
+    )
+    enc_proc = subprocess.Popen(cmd_ff, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert enc_proc.stdin is not None
+    frames_written = 0
+    try:
+        frames_written = stream_retimed_segments_to_stdin(
+            src_mp4=src_mp4,
+            frame_w=frame_w,
+            frame_h=frame_h,
+            need_scale=need_dec_scale,
+            fps=fps,
+            segments=segments,
+            dl_start=dl_start,
+            enc_stdin=enc_proc.stdin,
+        )
+    finally:
+        try:
+            enc_proc.stdin.close()
+        except Exception:
+            pass
+    enc_err = b""
+    if enc_proc.stderr is not None:
+        try:
+            enc_err = enc_proc.stderr.read()
+        finally:
+            try:
+                enc_proc.stderr.close()
+            except Exception:
+                pass
+    enc_proc.wait()
+    if enc_proc.returncode != 0:
+        err_tail = (enc_err or b"").decode("utf-8", errors="ignore").strip()[-400:]
+        raise RuntimeError(f"FFmpeg encode failed (exit {enc_proc.returncode}): {err_tail}")
+    print(f"[render] Done: {frames_written} frames encoded -> {out_mp4.name}", flush=True)
 
 
 if __name__ == "__main__":
