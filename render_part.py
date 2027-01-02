@@ -68,6 +68,54 @@ def _run_ytdlp_download(
     raise RuntimeError(f"yt-dlp failed across all strategies: {last_err}")
 
 
+VAULT_SRC_RE = re.compile(r"^vault://(uploads/[A-Za-z0-9_-]{6,64}\.(mp4|mov|webm|mkv|m4v))$")
+
+
+def _download_vault_source_cached(source_url: str, work: Path) -> Path:
+    m = VAULT_SRC_RE.match((source_url or "").strip())
+    if not m:
+        raise RuntimeError(f"Invalid vault source reference: {source_url!r}")
+    rel_path = m.group(1)
+    ext = m.group(2)
+    cached = work / f"vault_source.{ext}"
+    if cached.exists() and cached.stat().st_size > 1024:
+        return cached
+    hf_token = os.getenv("HF_TOKEN", "").strip()
+    hf_repo = os.getenv("HF_VAULT_REPO", "").strip()
+    if not (hf_token and hf_repo):
+        raise RuntimeError("Missing HF_TOKEN or HF_VAULT_REPO to fetch manual uploaded video.")
+    from huggingface_hub import hf_hub_download
+    dl = hf_hub_download(repo_id=hf_repo, filename=rel_path, repo_type="dataset", token=hf_token)
+    shutil.copy2(dl, cached)
+    return cached
+
+
+def _slice_local_video_with_ffmpeg(src_path: Path, start_sec: float, end_sec: float, out_path: Path, audio_only: bool = False) -> Path:
+    span = max(1.0, end_sec - start_sec)
+    if audio_only:
+        subprocess.run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{start_sec:.2f}",
+            "-t", f"{span:.2f}",
+            "-i", str(src_path),
+            "-vn", "-ac", "1", "-ar", "16000",
+            str(out_path),
+        ], check=True)
+    else:
+        subprocess.run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{start_sec:.2f}",
+            "-t", f"{span:.2f}",
+            "-i", str(src_path),
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart",
+            str(out_path),
+        ], check=True)
+    return out_path
+
+
 def run_auto_asr_part(manifest: dict, part_spec: dict, part_num: str, work: Path):
     """Generates exact millisecond .SRT cues via CPU faster-whisper (int8) when video has no captions."""
     from faster_whisper import WhisperModel
@@ -76,26 +124,30 @@ def run_auto_asr_part(manifest: dict, part_spec: dict, part_num: str, work: Path
     p_end = float(part_spec.get("partEndSec", p_start + 600))
     prefix = f"asr_slice_{part_num}"
     out_tpl = str(work / f"{prefix}.%(ext)s")
-
-    downloaded = _run_ytdlp_download(
-        [
-            "-f", "bestaudio/best[height<=480]/best",
-            "--download-sections", f"*{p_start:.2f}-{p_end:.2f}",
-            "-o", out_tpl,
-        ],
-        manifest["sourceUrl"],
-        work,
-        f"{prefix}.*",
-        min_bytes=1024,
-    )
-
     aud_wav = work / f"asr_mono_{part_num}.wav"
-    subprocess.run([
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-i", str(downloaded),
-        "-vn", "-ac", "1", "-ar", "16000",
-        str(aud_wav),
-    ], check=True)
+    src_url = str(manifest.get("sourceUrl") or "").strip()
+
+    if src_url.startswith("vault://"):
+        vault_src = _download_vault_source_cached(src_url, work)
+        _slice_local_video_with_ffmpeg(vault_src, p_start, p_end, aud_wav, audio_only=True)
+    else:
+        downloaded = _run_ytdlp_download(
+            [
+                "-f", "bestaudio/best[height<=480]/best",
+                "--download-sections", f"*{p_start:.2f}-{p_end:.2f}",
+                "-o", out_tpl,
+            ],
+            src_url,
+            work,
+            f"{prefix}.*",
+            min_bytes=1024,
+        )
+        subprocess.run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(downloaded),
+            "-vn", "-ac", "1", "-ar", "16000",
+            str(aud_wav),
+        ], check=True)
 
     model = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=4)
     segments, _ = model.transcribe(str(aud_wav), vad_filter=True)
@@ -328,27 +380,38 @@ def main():
     # Optional Whole-Part RVC v2 Voice Conversion
     final_audio = maybe_run_rvc(mixed_wav, cfg, work)
 
-    # 3. Download ONLY This 10-Min Slice via yt-dlp (+2s / +5s padding)
+    # 3. Acquire ONLY This 10-Min Slice (HF Vault for Manual Upload, yt-dlp for Link Fetch)
     p_start = max(0.0, float(part_spec.get("partStartSec", 0)))
     p_end = float(part_spec.get("partEndSec", p_start + 600))
     dl_start = max(0.0, p_start - 2.0)
     dl_end = p_end + 5.0
     max_h = 1080 if cfg.get("resolution", "1080p") == "1080p" else 720
     src_prefix = "slice"
-    fmt = f"bestvideo[height<={max_h}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<={max_h}][ext=mp4]/best[height<={max_h}]/best"
-    src_mp4 = _run_ytdlp_download(
-        [
-            "-f", fmt,
-            "--merge-output-format", "mp4",
-            "--download-sections", f"*{dl_start:.2f}-{dl_end:.2f}",
-            "--force-keyframes-at-cuts",
-            "-o", str(work / f"{src_prefix}.%(ext)s"),
-        ],
-        manifest["sourceUrl"],
-        work,
-        f"{src_prefix}.*",
-        min_bytes=4096,
-    )
+    src_url = str(manifest.get("sourceUrl") or "").strip()
+    if src_url.startswith("vault://"):
+        vault_src = _download_vault_source_cached(src_url, work)
+        src_mp4 = _slice_local_video_with_ffmpeg(
+            vault_src,
+            dl_start,
+            dl_end,
+            work / f"{src_prefix}.mp4",
+            audio_only=False,
+        )
+    else:
+        fmt = f"bestvideo[height<={max_h}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<={max_h}][ext=mp4]/best[height<={max_h}]/best"
+        src_mp4 = _run_ytdlp_download(
+            [
+                "-f", fmt,
+                "--merge-output-format", "mp4",
+                "--download-sections", f"*{dl_start:.2f}-{dl_end:.2f}",
+                "--force-keyframes-at-cuts",
+                "-o", str(work / f"{src_prefix}.%(ext)s"),
+            ],
+            src_url,
+            work,
+            f"{src_prefix}.*",
+            min_bytes=4096,
+        )
 
     # 4. FFmpeg Compositor (1:1 Parity with Frontend Calibration Studio)
     def clamp_f(val: float, lo: float, hi: float) -> float:
