@@ -607,16 +607,15 @@ def main():
         )
         cur = nxt
 
-    # Custom Font / Default Font ASS Subtitles (Canonical + Legacy Keys & CapCut Styles)
+    # Custom Font-First ASS Subtitles (falls back to system glyph font only if none uploaded)
     sub_cfg = cfg.get("subtitle", {})
     custom_font = cfg.get("customFont") or {}
-    default_font = "Inter" if target_lang == "en" else "Noto Sans Myanmar"
-    sub_font_choice = cfg.get("subtitleFontFamily") or sub_cfg.get("fontFamily", default_font)
+    fallback_font = "Inter" if target_lang == "en" else "Noto Sans Myanmar"
     font_name = (
-        custom_font.get("name")
-        if custom_font.get("enabled") and custom_font.get("name") and sub_font_choice == "Custom"
-        else None
-    ) or (default_font if sub_font_choice == "Custom" else sub_font_choice)
+        str(custom_font.get("name")).strip()
+        if custom_font.get("enabled", True) and str(custom_font.get("name") or "").strip()
+        else fallback_font
+    )
 
     sub_preset = str(cfg.get("subtitlePreset") or sub_cfg.get("preset") or "classic-white")
     sub_size = float(cfg.get("subtitleFontSize", sub_cfg.get("fontSize", 16)))
