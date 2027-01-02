@@ -2,6 +2,9 @@ import os
 import re
 import sys
 import json
+import zlib
+import array
+import struct
 import shutil
 import asyncio
 import subprocess
@@ -272,6 +275,448 @@ def hex_to_ass_color(hex_str: str) -> str:
     return f"&H00{b.upper()}{g.upper()}{r.upper()}"
 
 
+MYANMAR_CLAUSE_MARKERS = (
+    "ပေမယ့်", "လိုက်တဲ့", "သွားတဲ့", "နေတဲ့", "ခဲ့တဲ့", "လာတဲ့",
+    "ပြီး", "တဲ့", "တော့", "မှာ", "ကို", "နဲ့", "လို့", "ရင်", "တုန်း", "တွေ", "များ", "က",
+)
+MYANMAR_NUM_CLASSIFIER_PREFIXES = (
+    "တစ်", "နှစ်", "သုံး", "လေး", "ငါး", "ခြောက်", "ခုနစ်", "ရှစ်", "ကိုး", "ဆယ်",
+)
+_EN_BREAK_AFTER_RE = re.compile(
+    r"[,;:.!?—–-]$|^(?:and|but|so|or|when|while|after|before|because|that|who|which|until|then)$",
+    re.IGNORECASE,
+)
+
+
+def strip_dubbing_tag_artifacts(text: str) -> str:
+    """Removes leaked [#012 | ...], #012, and [00:01:02-00:01:06] artifacts while preserving numbers."""
+    out = str(text or "")
+    if not out:
+        return ""
+    out = re.sub(r"\[#?\d{1,4}\s*\|[^\]]*\]", " ", out)
+    out = re.sub(r"\[#\d{1,4}\]", " ", out)
+    out = re.sub(r"\(\s*#\d{1,4}\s*\)", " ", out)
+    out = re.sub(
+        r"\[\d{1,2}[:.]\d{2}(?:[:.]\d{2})?(?:[.,]\d{1,3})?(?:\s*[-–—~]\s*\d{1,2}[:.]\d{2}(?:[:.]\d{2})?(?:[.,]\d{1,3})?)?\]",
+        " ",
+        out,
+    )
+    out = re.sub(r"(^|[^\w])#\d{1,4}(?![0-9])", r"\1 ", out)
+    out = re.sub(r"^\s*(?:\[\s*\d{1,4}\s*\]\s*)+", "", out)
+    out = re.sub(r"^\s*[:|]+\s*", "", out)
+    return re.sub(r"\s+", " ", out).strip()
+
+
+def _is_myanmar_onset(ch: str) -> bool:
+    return ("\u1000" <= ch <= "\u102A") or ch in ("\u103F", "\u104E")
+
+
+def count_myanmar_syllables(text: str) -> int:
+    """Counts spoken Myanmar syllables while skipping virama-stacked subscripts and asat codas."""
+    s = str(text or "")
+    count = 0
+    for i, ch in enumerate(s):
+        if not _is_myanmar_onset(ch):
+            continue
+        prev_ch = s[i - 1] if i > 0 else ""
+        next_ch = s[i + 1] if i + 1 < len(s) else ""
+        if prev_ch == "\u1039" or next_ch in ("\u103A", "\u1039"):
+            continue
+        count += 1
+    return count
+
+
+def compute_phrase_weights(phrases: list[str]) -> list[float]:
+    if not phrases:
+        return [1.0]
+    raw_weights: list[float] = []
+    for idx, p in enumerate(phrases):
+        txt = (p or "").strip()
+        is_last = idx == len(phrases) - 1
+        if re.search(r"[\u1000-\u109F]", txt):
+            mm_syl = count_myanmar_syllables(txt)
+            pause_bonus = 1.5 if (not is_last and re.search(r"[၊။,;]", txt)) else 0.0
+            raw_weights.append(max(2.0, mm_syl + pause_bonus))
+        else:
+            words = [w for w in txt.split() if w]
+            syl = 0
+            for w in words:
+                clean_w = re.sub(r"[^a-z]", "", w.lower())
+                trimmed = re.sub(r"(?:[^laeiouy]es|ed|e)$", "", clean_w)
+                vowels = re.findall(r"[aeiouy]{1,2}", trimmed)
+                syl += max(1, len(vowels))
+            pause_bonus = 1.4 if (not is_last and re.search(r"[,;:]", txt)) else 0.0
+            raw_weights.append(max(2.0, syl + pause_bonus))
+    total = max(1.0, sum(raw_weights))
+    return [w / total for w in raw_weights]
+
+
+def split_myanmar_sentences_clean(raw: str) -> list[str]:
+    clean = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if not clean:
+        return []
+    sentences: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(clean)
+    while i < n:
+        ch = clean[i]
+        buf.append(ch)
+        if ch in ("။", "!", "?"):
+            while i + 1 < n and clean[i + 1] in ("။", "!", "?", '"', "”"):
+                i += 1
+                buf.append(clean[i])
+            trimmed = "".join(buf).strip()
+            if trimmed:
+                sentences.append(trimmed)
+            buf = []
+        i += 1
+    rest = "".join(buf).strip()
+    if rest:
+        sentences.append(rest)
+    return sentences
+
+
+def split_myanmar_sentence_balanced(sentence: str, is_portrait: bool = False) -> list[str]:
+    clean = re.sub(r"\s+", " ", str(sentence or "")).strip()
+    if not clean:
+        return []
+    max_single_syl = 12 if is_portrait else 18
+    min_chunk_syl = 4 if is_portrait else 5
+    total_syl = count_myanmar_syllables(clean)
+    if total_syl <= max_single_syl:
+        return [clean]
+
+    target_parts = min(10, max(2, (total_syl + max_single_syl - 1) // max_single_syl))
+    syl_before = [0] * (len(clean) + 1)
+    running = 0
+    for i, ch in enumerate(clean):
+        syl_before[i] = running
+        if _is_myanmar_onset(ch):
+            prev_ch = clean[i - 1] if i > 0 else ""
+            next_ch = clean[i + 1] if i + 1 < len(clean) else ""
+            if prev_ch != "\u1039" and next_ch not in ("\u103A", "\u1039"):
+                running += 1
+    syl_before[len(clean)] = running
+
+    def is_clean_onset_at(idx: int) -> bool:
+        if idx <= 0 or idx >= len(clean):
+            return False
+        ch, prev_ch = clean[idx], clean[idx - 1]
+        next_ch = clean[idx + 1] if idx + 1 < len(clean) else ""
+        if ch == " ":
+            return True
+        if re.match(r"[0-9A-Za-z]", ch) and re.match(r"[0-9A-Za-z.,]", prev_ch):
+            return False
+        if not _is_myanmar_onset(ch):
+            return False
+        return prev_ch != "\u1039" and next_ch not in ("\u103A", "\u1039")
+
+    def breaks_protected_prefix(idx: int) -> bool:
+        left = clean[max(0, idx - 8):idx]
+        if any(left.endswith(p) for p in MYANMAR_NUM_CLASSIFIER_PREFIXES):
+            return True
+        return clean[idx - 1] in ("အ", "မ")
+
+    candidates: list[tuple[int, int, int, bool]] = []
+    for i in range(2, len(clean) - 2):
+        ch, prev_ch = clean[i], clean[i - 1]
+        if ch == " " or prev_ch in ("၊", ",", ";"):
+            candidates.append((i, syl_before[i], 0, ch == " "))
+            continue
+        if not is_clean_onset_at(i) or breaks_protected_prefix(i):
+            continue
+        matched_clause = any(i >= len(m) and clean[i - len(m):i] == m for m in MYANMAR_CLAUSE_MARKERS)
+        candidates.append((i, syl_before[i], 1 if matched_clause else 2, False))
+
+    if not candidates:
+        return [clean]
+
+    parts: list[list] = []
+    last_cut_idx = 0
+    last_cut_syl = 0
+    for p in range(1, target_parts):
+        remaining = target_parts - p
+        ideal_syl = (p / target_parts) * total_syl
+        min_syl = last_cut_syl + min_chunk_syl
+        max_syl = total_syl - remaining * min_chunk_syl
+        if min_syl > max_syl:
+            break
+        best = None
+        best_score = float("inf")
+        for idx, syl_pos, prio, spaced in candidates:
+            if idx <= last_cut_idx + 1 or syl_pos < min_syl or syl_pos > max_syl:
+                continue
+            score = abs(syl_pos - ideal_syl) + prio * 3.5
+            if score < best_score:
+                best_score = score
+                best = (idx, syl_pos, spaced)
+        if best is None:
+            break
+        cut_idx, cut_syl, spaced = best
+        seg = clean[last_cut_idx:cut_idx].strip()
+        if seg:
+            parts.append([seg, spaced])
+            last_cut_idx = cut_idx
+            last_cut_syl = cut_syl
+
+    tail = clean[last_cut_idx:].strip()
+    if tail:
+        parts.append([tail, False])
+
+    # Orphan-merge pass: fold tiny fragments (< min_chunk_syl) into the shorter neighbor
+    guard = 0
+    while len(parts) > 1 and guard < 12:
+        guard += 1
+        tiny_idx = next(
+            (idx for idx, item in enumerate(parts) if count_myanmar_syllables(item[0]) < min_chunk_syl),
+            -1,
+        )
+        if tiny_idx == -1:
+            break
+        if tiny_idx == 0:
+            sep = " " if parts[0][1] else ""
+            parts[1] = [f"{parts[0][0]}{sep}{parts[1][0]}".strip(), parts[1][1]]
+            parts.pop(0)
+        elif tiny_idx == len(parts) - 1:
+            sep = " " if parts[tiny_idx - 1][1] else ""
+            parts[tiny_idx - 1] = [f"{parts[tiny_idx - 1][0]}{sep}{parts[tiny_idx][0]}".strip(), parts[tiny_idx][1]]
+            parts.pop(tiny_idx)
+        else:
+            prev_syl = count_myanmar_syllables(parts[tiny_idx - 1][0])
+            next_syl = count_myanmar_syllables(parts[tiny_idx + 1][0])
+            if prev_syl <= next_syl:
+                sep = " " if parts[tiny_idx - 1][1] else ""
+                parts[tiny_idx - 1] = [f"{parts[tiny_idx - 1][0]}{sep}{parts[tiny_idx][0]}".strip(), parts[tiny_idx][1]]
+            else:
+                sep = " " if parts[tiny_idx][1] else ""
+                parts[tiny_idx + 1] = [f"{parts[tiny_idx][0]}{sep}{parts[tiny_idx + 1][0]}".strip(), parts[tiny_idx + 1][1]]
+            parts.pop(tiny_idx)
+
+    return [p[0] for p in parts if p[0]]
+
+
+def split_phrase_into_sub_parts(phrase_text: str, is_portrait: bool = False) -> list[str]:
+    clean = strip_dubbing_tag_artifacts(re.sub(r"\s+", " ", str(phrase_text or "")).strip())
+    if not clean:
+        return []
+    if re.search(r"[\u1000-\u109F]", clean):
+        out: list[str] = []
+        for sent in split_myanmar_sentences_clean(clean):
+            out.extend(split_myanmar_sentence_balanced(sent, is_portrait))
+        return out or [clean]
+
+    words = clean.split(" ")
+    max_single_chars = 18 if is_portrait else 26
+    if len(words) <= 2 or (len(words) <= 3 and len(clean) <= max_single_chars):
+        return [clean]
+
+    words_per_part = 2.5 if is_portrait else 3.5
+    min_step = 1 if len(words) < 4 else 2
+    max_parts_by_step = max(2, len(words) // min_step)
+    target_parts = min(14, max(2, min(max_parts_by_step, round(len(words) / words_per_part))))
+
+    parts: list[str] = []
+    cursor = 0
+    for p in range(target_parts - 1):
+        rem_parts = target_parts - p
+        rem_words = len(words) - cursor
+        if rem_words <= rem_parts:
+            break
+        ideal_step = round(rem_words / rem_parts)
+        min_end = cursor + min_step
+        max_end = len(words) - (rem_parts - 1) * min_step
+        if min_end > max_end:
+            break
+        best_end = max(min_end, min(max_end, cursor + ideal_step))
+        for offset in (0, 1):
+            cands = [best_end] if offset == 0 else [best_end - 1, best_end + 1]
+            hit = next(
+                (i for i in cands if min_end <= i <= max_end and _EN_BREAK_AFTER_RE.search(words[i - 1])),
+                None,
+            )
+            if hit is not None:
+                best_end = hit
+                break
+        parts.append(" ".join(words[cursor:best_end]))
+        cursor = best_end
+
+    if cursor < len(words):
+        tail_words = words[cursor:]
+        if parts and len(tail_words) == 1 and len(words) >= 4:
+            parts[-1] = f"{parts[-1]} {tail_words[0]}"
+        else:
+            parts.append(" ".join(tail_words))
+    return [p for p in parts if p]
+
+
+def compute_rms_aligned_sub_cue_spans(
+    mp3_path: Path, phrases: list[str], total_dur_sec: float
+) -> list[tuple[float, float, str]]:
+    """Aligns split single-line sub-cues to 15ms RMS energy valleys (±0.25s) in synthesized TTS audio."""
+    dur = max(0.2, float(total_dur_sec))
+    if not phrases:
+        return []
+    if len(phrases) == 1:
+        return [(0.0, dur, phrases[0])]
+
+    weights = compute_phrase_weights(phrases)
+    split_times: list[float] = []
+
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-i", str(mp3_path),
+                "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "16000", "pipe:1",
+            ],
+            capture_output=True,
+            timeout=10,
+        )
+        raw = proc.stdout if proc.returncode == 0 else b""
+        if len(raw) >= 640:
+            samples = array.array("h")
+            samples.frombytes(raw[: len(raw) - (len(raw) % 2)])
+            sr = 16000
+            frame_dur = 0.015
+            frame_samples = max(1, int(round(sr * frame_dur)))
+            frame_count = max(1, (len(samples) + frame_samples - 1) // frame_samples)
+            rms: list[float] = []
+            energy_sum = 0.0
+            for f in range(frame_count):
+                s0 = f * frame_samples
+                s1 = min(len(samples), s0 + frame_samples)
+                cnt = max(1, s1 - s0)
+                sq = 0.0
+                for v in samples[s0:s1]:
+                    nf = v / 32768.0
+                    sq += nf * nf
+                val = (sq / cnt) ** 0.5
+                rms.append(val)
+                energy_sum += val
+            avg_rms = energy_sum / max(1, frame_count)
+            if avg_rms > 0.001:
+                min_seg = min(0.35, (dur / len(phrases)) * 0.5)
+                cum_w = 0.0
+                radius = 0.25
+                for k in range(len(phrases) - 1):
+                    cum_w += weights[k]
+                    prev_t = 0.0 if k == 0 else split_times[-1]
+                    min_t = prev_t + min_seg
+                    rem = len(phrases) - 1 - k
+                    max_t = max(min_t, dur - rem * min_seg)
+                    expected_t = max(min_t, min(max_t, cum_w * dur))
+                    sf = max(0, int(max(min_t, expected_t - radius) / frame_dur))
+                    ef = min(frame_count - 1, int(min(max_t, expected_t + radius) / frame_dur) + 1)
+                    best_t, best_score = expected_t, float("inf")
+                    for f in range(sf, ef + 1):
+                        cand_t = (f + 0.5) * frame_dur
+                        if cand_t < min_t or cand_t > max_t:
+                            continue
+                        norm_e = rms[f] / avg_rms
+                        dist_pen = (abs(cand_t - expected_t) / radius) * 0.30
+                        score = norm_e + dist_pen
+                        if score < best_score:
+                            best_score = score
+                            best_t = cand_t
+                    split_times.append(best_t)
+    except Exception:
+        split_times = []
+
+    if len(split_times) != len(phrases) - 1:
+        cum_w = 0.0
+        split_times = []
+        for k in range(len(phrases) - 1):
+            cum_w += weights[k]
+            split_times.append(max(0.05, min(dur - 0.05, cum_w * dur)))
+
+    spans: list[tuple[float, float, str]] = []
+    cur_t = 0.0
+    for k, text in enumerate(phrases):
+        end_t = dur if k == len(phrases) - 1 else max(cur_t + 0.08, split_times[k])
+        spans.append((cur_t, min(dur, end_t), text))
+        cur_t = end_t
+    return spans
+
+
+def _smoothstep01(x: float) -> float:
+    t = max(0.0, min(1.0, x))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def write_smoothstep_alpha_mask_png(
+    path: Path, width: int, height: int, feather_pct: float, is_band: bool = True
+) -> Path:
+    """Writes a tiny 8-bit grayscale smoothstep feather alpha mask PNG using stdlib zlib/struct."""
+    w = max(2, int(width))
+    h = max(2, int(height))
+    f_norm = max(0.0, min(1.0, float(feather_pct) / 100.0))
+
+    rows = bytearray()
+    if is_band:
+        edge_frac = 0.0 if f_norm <= 0.005 else max(0.02, min(0.42, f_norm * 0.36))
+        for y in range(h):
+            ny = (y + 0.5) / h
+            dist_y = min(ny, 1.0 - ny)
+            alpha = int(round(_smoothstep01(dist_y / edge_frac) * 255.0)) if edge_frac > 0 else 255
+            rows.append(0)  # PNG filter type None
+            rows.extend([alpha] * w)
+    else:
+        min_dim = max(8.0, float(min(w, h)))
+        feather_px = 0.0 if f_norm <= 0.005 else max(1.0, f_norm * min_dim * 0.42)
+        edge_x = min(w * 0.46, feather_px) if feather_px > 0 else 0.0
+        edge_y = min(h * 0.46, feather_px) if feather_px > 0 else 0.0
+        ax_lut = [
+            _smoothstep01(min(x + 0.5, w - (x + 0.5)) / edge_x) if edge_x > 0.5 else 1.0
+            for x in range(w)
+        ]
+        for y in range(h):
+            ay = _smoothstep01(min(y + 0.5, h - (y + 0.5)) / edge_y) if edge_y > 0.5 else 1.0
+            rows.append(0)
+            rows.extend(int(round(ax * ay * 255.0)) for ax in ax_lut)
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0)  # 8-bit grayscale
+    idat = zlib.compress(bytes(rows), level=6)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    path.write_bytes(png_bytes)
+
+
+def compute_video_encode_params(is_1080: bool, is_portrait: bool = False, fps: int = 24) -> dict[str, str]:
+    """Computes balanced H.264 target bitrate, maxrate, and bufsize matching resolution & FPS."""
+    fps_mult = 1.12 if int(fps or 24) >= 30 else 1.0
+    if is_1080:
+        base_k = 4000 if is_portrait else 3800
+    else:
+        base_k = 2300 if is_portrait else 2200
+    target_k = int(round((base_k * fps_mult) / 100.0) * 100)
+    maxrate_k = int(round((target_k * 1.25) / 100.0) * 100)
+    bufsize_k = int(round((target_k * 2.15) / 100.0) * 100)
+    return {
+        "bitrate": f"{target_k}k",
+        "maxrate": f"{maxrate_k}k",
+        "bufsize": f"{bufsize_k}k",
+    }
+
+
+def normalize_audio_loudness(src_wav: Path, dst_wav: Path, target_lufs: float = -16.0) -> Path:
+    """Broadcast -16 LUFS loudness normalization with safe fallback for ultra-short/silent audio."""
+    try:
+        subprocess.run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(src_wav),
+            "-af", f"loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11,alimiter=limit=0.95",
+            "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+            str(dst_wav),
+        ], check=True)
+        if dst_wav.exists() and dst_wav.stat().st_size > 1024:
+            return dst_wav
+    except Exception:
+        pass
+    return src_wav
+
+
 def maybe_run_rvc(mixed_wav: Path, cfg: dict, work: Path) -> Path:
     rvc_cfg = cfg.get("rvc") or {}
     if not rvc_cfg.get("enabled"):
@@ -342,8 +787,8 @@ def main():
     pitch_str = f"{pitch_hz:+d}Hz"
     mp3_files = asyncio.run(synth_part_edge_tts(lines, voice, rate_str, work, pitch_str))
 
-    # 2. Probe Exact TTS Durations -> 0.50x-1.50x Speed Sync & Single-Line ASS Subtitles
-    segments, ass_events, cat_audio = [], [], []
+    # 2. Probe Exact TTS Durations -> 0.50x-1.50x Speed Sync
+    segments, cue_timings, cat_audio = [], [], []
     cursor = 0.0
     for idx, mp3_path in enumerate(mp3_files):
         pr = subprocess.run(
@@ -356,7 +801,7 @@ def main():
         s_end = max(s_start + 0.4, float(ln["end"]))
         src_span = s_end - s_start
         rate = min(1.50, max(0.50, src_span / tts_dur))
-        slot_dur = max(tts_dur, src_span / 1.50) if (src_span / tts_dur) > 1.50 else tts_dur
+        slot_dur = max(tts_dur + 0.08, src_span / 1.50) if (src_span / tts_dur) > 1.50 else (tts_dur + 0.08)
 
         segments.append({"srcStart": s_start, "srcEnd": s_end, "rate": round(rate, 4), "slotDur": round(slot_dur, 4)})
         padded_wav = work / f"pad_{idx:04d}.wav"
@@ -365,8 +810,7 @@ def main():
             "-af", f"apad=whole_dur={slot_dur:.3f}", "-ar", "48000", "-ac", "2", str(padded_wav),
         ], check=True)
         cat_audio.append(f"file '{padded_wav.resolve().as_posix()}'")
-        clean_sub = ln["text"].replace("\n", " ").replace("{", "(").replace("}", ")")
-        ass_events.append(f"Dialogue: 0,{fmt_ass_time(cursor)},{fmt_ass_time(cursor + tts_dur)},Default,,0,0,0,,{clean_sub}")
+        cue_timings.append((mp3_path, cursor, tts_dur, ln["text"]))
         cursor += slot_dur
 
     aud_list = work / "aud_list.txt"
@@ -377,8 +821,11 @@ def main():
         "-i", str(aud_list), "-c:a", "pcm_s16le", str(mixed_wav),
     ], check=True)
 
+    # Broadcast -16 LUFS Loudness Normalization before optional RVC v2 conversion
+    norm_wav = normalize_audio_loudness(mixed_wav, work / "norm_audio.wav", target_lufs=-16.0)
+
     # Optional Whole-Part RVC v2 Voice Conversion
-    final_audio = maybe_run_rvc(mixed_wav, cfg, work)
+    final_audio = maybe_run_rvc(norm_wav, cfg, work)
 
     # 3. Acquire ONLY This 10-Min Slice (HF Vault for Manual Upload, yt-dlp for Link Fetch)
     p_start = max(0.0, float(part_spec.get("partStartSec", 0)))
@@ -417,13 +864,53 @@ def main():
     def clamp_f(val: float, lo: float, hi: float) -> float:
         return max(lo, min(hi, val))
 
-    out_w = 1920 if cfg.get("resolution", "1080p") == "1080p" else 1280
-    out_h = 1080 if cfg.get("resolution", "1080p") == "1080p" else 720
-    if cfg.get("ratio") == "9:16":
-        out_w, out_h = (1080, 1920) if cfg.get("resolution", "1080p") == "1080p" else (720, 1280)
+    # Probe source dimensions once for 'original' ratio & fgCoversBox optimization
+    src_w, src_h = 1920, 1080
+    try:
+        pr_dim = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height",
+                "-of", "json", str(src_mp4),
+            ],
+            capture_output=True, text=True,
+        )
+        streams = (json.loads(pr_dim.stdout or "{}").get("streams") or [])
+        if streams:
+            src_w = max(2, int(streams[0].get("width") or 1920))
+            src_h = max(2, int(streams[0].get("height") or 1080))
+    except Exception:
+        pass
+
+    ratio_mode = str(cfg.get("ratio") or "16:9").lower()
+    is_1080 = cfg.get("resolution", "1080p") == "1080p"
+    def to_even(val: float) -> int:
+        return max(2, int(round(float(val) / 2.0) * 2))
+
+    if ratio_mode == "9:16":
+        out_w, out_h = (1080, 1920) if is_1080 else (720, 1280)
+    elif ratio_mode == "original":
+        src_aspect = src_w / max(1.0, float(src_h))
+        short_edge = 1080.0 if is_1080 else 720.0
+        max_long = 1920.0 if is_1080 else 1280.0
+        if src_w >= src_h:
+            cand_h = short_edge
+            cand_w = cand_h * src_aspect
+            if cand_w > max_long:
+                cand_w = max_long
+                cand_h = cand_w / src_aspect
+        else:
+            cand_w = short_edge
+            cand_h = cand_w / src_aspect
+            if cand_h > max_long:
+                cand_h = max_long
+                cand_w = cand_h * src_aspect
+        out_w, out_h = to_even(cand_w), to_even(cand_h)
+    else:
+        out_w, out_h = (1920, 1080) if is_1080 else (1280, 720)
 
     fps = int(cfg.get("fps") or cfg.get("exportFps") or 24)
-    bitrate = "3800k" if cfg.get("resolution", "1080p") == "1080p" else "2200k"
+    enc_params = compute_video_encode_params(is_1080=is_1080, is_portrait=(out_h > out_w * 1.05), fps=fps)
     flip = bool(cfg["mirrorFlip"]) if "mirrorFlip" in cfg else bool(cfg.get("flip", True))
     zoom = max(0.8, min(2.0, float(cfg.get("zoom", 109)) / 100.0))
     off_x = clamp_f(float(cfg["panX"] if "panX" in cfg else cfg.get("offsetX", 3)), -100.0, 100.0)
@@ -508,6 +995,26 @@ def main():
     pan_shift_x = int(round((off_x / 100.0) * out_w * 0.35))
     pan_shift_y = int(round((off_y / 100.0) * out_h * 0.35))
 
+    # Check whether the foreground picture already covers the entire output box
+    src_aspect_f = src_w / max(1.0, float(src_h))
+    out_aspect_f = out_w / max(1.0, float(out_h))
+    if src_aspect_f > out_aspect_f:
+        base_fw = float(out_w)
+        base_fh = base_fw / src_aspect_f
+    else:
+        base_fh = float(out_h)
+        base_fw = base_fh * src_aspect_f
+    fg_w = base_fw * zoom
+    fg_h = base_fh * zoom
+    fg_left = (out_w / 2.0) + pan_shift_x - (fg_w / 2.0)
+    fg_top = (out_h / 2.0) + pan_shift_y - (fg_h / 2.0)
+    fg_covers_box = (
+        fg_left <= 0.5
+        and fg_top <= 0.5
+        and (fg_left + fg_w) >= (out_w - 0.5)
+        and (fg_top + fg_h) >= (out_h - 0.5)
+    )
+
     if fit_mode == "fill":
         fw = max(out_w, scaled_w)
         fh = max(out_h, scaled_h)
@@ -516,6 +1023,15 @@ def main():
         fc.append(
             f"[vcat]fps={fps},scale={fw}:{fh}:force_original_aspect_ratio=increase,"
             f"crop={out_w}:{out_h}:{cx}:{cy},{grade_chain}[vgraded]"
+        )
+    elif fg_covers_box:
+        fg_w_even = max(out_w, to_even(fg_w))
+        fg_h_even = max(out_h, to_even(fg_h))
+        crop_x = max(0, min(fg_w_even - out_w, int(round((fg_w_even - out_w) / 2.0 - pan_shift_x))))
+        crop_y = max(0, min(fg_h_even - out_h, int(round((fg_h_even - out_h) / 2.0 - pan_shift_y))))
+        fc.append(
+            f"[vcat]fps={fps},scale={fg_w_even}:{fg_h_even}:force_original_aspect_ratio=increase,"
+            f"crop={out_w}:{out_h}:{crop_x}:{crop_y},{grade_chain}[vgraded]"
         )
     else:
         if canvas_bg_mode == "blur":
@@ -573,6 +1089,9 @@ def main():
                 "is_band": False,
             })
 
+    extra_inputs: list[str] = []
+    next_input_idx = 2  # 0 = src_mp4, 1 = final_audio
+
     for b_idx, box in enumerate(blur_boxes):
         bx = max(0, min(out_w - 8, int(round((box["x"] / 100.0) * out_w))))
         by = max(0, min(out_h - 8, int(round((box["y"] / 100.0) * out_h))))
@@ -589,22 +1108,27 @@ def main():
         else:
             fx_core = f"gblur=sigma={sigma}"
 
-        if feather_pct > 2.0:
-            if box["is_band"]:
-                f_px = max(2, int(round((feather_pct / 100.0) * bh * 0.45)))
-                alpha_expr = f"255*min(1\\,min(Y/{f_px}\\,(H-1-Y)/{f_px}))"
-            else:
-                fx_px = max(2, int(round((feather_pct / 100.0) * bw * 0.35)))
-                fy_px = max(2, int(round((feather_pct / 100.0) * bh * 0.35)))
-                alpha_expr = f"255*min(1\\,min(min(X\\,W-1-X)/{fx_px}\\,min(Y\\,H-1-Y)/{fy_px}))"
-            fx_core += f",format=yuva420p,geq=lum='lum(X\\,Y)':cb='cb(X\\,Y)':cr='cr(X\\,Y)':a='{alpha_expr}'"
-
         nxt = f"[vb{b_idx}]"
-        fc.append(
-            f"{cur}split=2[b{b_idx}][t{b_idx}];"
-            f"[t{b_idx}]crop={bw}:{bh}:{bx}:{by},{fx_core}[bl{b_idx}];"
-            f"[b{b_idx}][bl{b_idx}]overlay={bx}:{by}{nxt}"
-        )
+        if feather_pct > 2.0:
+            # Fast smoothstep PNG alpha mask + alphamerge (replaces slow CPU-per-pixel geq filter)
+            mask_path = work / f"blur_mask_{b_idx}.png"
+            write_smoothstep_alpha_mask_png(mask_path, bw, bh, feather_pct, is_band=bool(box["is_band"]))
+            mask_idx = next_input_idx
+            next_input_idx += 1
+            extra_inputs.extend(["-framerate", str(fps), "-loop", "1", "-i", str(mask_path)])
+            fc.append(
+                f"{cur}split=2[b{b_idx}][t{b_idx}];"
+                f"[t{b_idx}]crop={bw}:{bh}:{bx}:{by},{fx_core},format=yuva420p[fg{b_idx}];"
+                f"[{mask_idx}:v]format=gray[mk{b_idx}];"
+                f"[fg{b_idx}][mk{b_idx}]alphamerge[bl{b_idx}];"
+                f"[b{b_idx}][bl{b_idx}]overlay={bx}:{by}:shortest=1{nxt}"
+            )
+        else:
+            fc.append(
+                f"{cur}split=2[b{b_idx}][t{b_idx}];"
+                f"[t{b_idx}]crop={bw}:{bh}:{bx}:{by},{fx_core}[bl{b_idx}];"
+                f"[b{b_idx}][bl{b_idx}]overlay={bx}:{by}{nxt}"
+            )
         cur = nxt
 
     # Custom Font-First ASS Subtitles (falls back to system glyph font only if none uploaded)
@@ -619,7 +1143,9 @@ def main():
 
     sub_preset = str(cfg.get("subtitlePreset") or sub_cfg.get("preset") or "classic-white")
     sub_size = float(cfg.get("subtitleFontSize", sub_cfg.get("fontSize", 16)))
-    font_px = max(24, int(round(sub_size * (out_w / 640.0) * 1.30)))
+    is_portrait = out_h > out_w * 1.05
+    portrait_scale_boost = 1.32 if is_portrait else 1.0
+    font_px = max(24, int(round(sub_size * (out_w / 640.0) * portrait_scale_boost * 1.30)))
     primary_col = hex_to_ass_color(str(cfg.get("subtitleColor") or sub_cfg.get("color", "#ffffff")))
     bold_on = bool(cfg["subtitleBold"]) if "subtitleBold" in cfg else bool(sub_cfg.get("bold", True))
     bold_flag = -1 if bold_on else 0
@@ -647,9 +1173,29 @@ def main():
     lock_blur = (
         bool(cfg["lockToBlurZone"]) if "lockToBlurZone" in cfg else bool(sub_cfg.get("lockToBlurZone", True))
     ) and blur_enabled
+    band_y_pct = float(bb.get("y", 82))
+    band_h_pct = min(float(bb.get("height", 13)), max(1.0, 100.0 - band_y_pct))
+    if lock_blur:
+        line_h_factor = 1.24 if target_lang == "en" else 1.38
+        max_sub_h = max(int(round(font_px * 0.9)), int(round((band_h_pct / 100.0) * out_h * 0.96)))
+        while font_px > 20 and int(round(font_px * line_h_factor)) > max_sub_h:
+            font_px -= 1
     manual_y = float(cfg.get("subtitleManualY", sub_cfg.get("yOffsetPct", 91)))
-    center_y_pct = (float(bb.get("y", 82)) + float(bb.get("height", 13)) / 2.0) if lock_blur else manual_y
+    effective_manual_y = 74.0 if (is_portrait and manual_y >= 85.0) else manual_y
+    center_y_pct = (band_y_pct + band_h_pct / 2.0) if lock_blur else effective_manual_y
     margin_v = max(16, int(round(((100.0 - center_y_pct) / 100.0) * out_h - (font_px * 0.5))))
+
+    # Generate Myanmar-aware balanced single-line ASS events with 15ms RMS breath-valley alignment
+    sub_offset_sec = float(cfg.get("globalOffsetSec", sub_cfg.get("globalOffsetSec", 0.0)) or 0.0)
+    ass_events: list[str] = []
+    for mp3_path, cue_cursor, tts_dur, raw_text in cue_timings:
+        cleaned_text = strip_dubbing_tag_artifacts(raw_text).replace("\n", " ").replace("{", "(").replace("}", ")")
+        chunks = split_phrase_into_sub_parts(cleaned_text, is_portrait=is_portrait)
+        spans = compute_rms_aligned_sub_cue_spans(mp3_path, chunks, tts_dur)
+        for rel_start, rel_end, chunk_txt in spans:
+            t0 = max(0.0, cue_cursor + rel_start + sub_offset_sec)
+            t1 = max(t0 + 0.08, cue_cursor + rel_end + sub_offset_sec)
+            ass_events.append(f"Dialogue: 0,{fmt_ass_time(t0)},{fmt_ass_time(t1)},Default,,0,0,0,,{chunk_txt}")
 
     ass_path = work / "subs.ass"
     ass_text = (
@@ -666,14 +1212,15 @@ def main():
     # Upper-Right Static PNG Logo Overlay (Never Mirrored)
     logo_path = work / "logo.png"
     logo_cfg = cfg.get("logo", {})
-    extra_inputs = []
     if logo_path.exists() and logo_cfg.get("enabled", True):
-        extra_inputs = ["-i", str(logo_path)]
+        logo_idx = next_input_idx
+        next_input_idx += 1
+        extra_inputs.extend(["-i", str(logo_path)])
         lg_w = max(24, int(round((float(logo_cfg.get("sizePct", 8)) / 100.0) * out_w)))
         lg_alpha = max(0.1, min(1.0, float(logo_cfg.get("opacityPct", 85)) / 100.0))
         mx = int(round((float(logo_cfg.get("marginRightPct", 3)) / 100.0) * out_w))
         my = int(round((float(logo_cfg.get("marginTopPct", 3)) / 100.0) * out_h))
-        fc.append(f"[2:v]scale={lg_w}:-1,format=rgba,colorchannelmixer=aa={lg_alpha:.2f}[lg];{cur}[lg]overlay=W-w-{mx}:{my}[vout]")
+        fc.append(f"[{logo_idx}:v]scale={lg_w}:-1,format=rgba,colorchannelmixer=aa={lg_alpha:.2f}[lg];{cur}[lg]overlay=W-w-{mx}:{my}[vout]")
     else:
         fc.append(f"{cur}null[vout]")
 
@@ -682,7 +1229,8 @@ def main():
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-threads", "4",
         "-i", str(src_mp4), "-i", str(final_audio), *extra_inputs,
         "-filter_complex", ";".join(fc), "-map", "[vout]", "-map", "1:a:0",
-        "-c:v", "libx264", "-preset", "superfast", "-b:v", bitrate, "-maxrate", "4500k", "-bufsize", "8000k",
+        "-c:v", "libx264", "-preset", "superfast",
+        "-b:v", enc_params["bitrate"], "-maxrate", enc_params["maxrate"], "-bufsize", enc_params["bufsize"],
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
         "-shortest", "-movflags", "+faststart", str(out_mp4),
     ]
